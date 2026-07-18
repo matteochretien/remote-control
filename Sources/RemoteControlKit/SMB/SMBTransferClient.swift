@@ -66,7 +66,22 @@ public actor SMBTransferClient: TransferClient {
 
         guard let share = location.share else {
             // Root of a share-browsing connection: enumerate the shares.
-            let shares = try await client.listShares()
+            //
+            // The library only attaches the IPC$ tree that share enumeration
+            // needs when no tree is currently attached — otherwise it reuses
+            // whatever tree is connected and tries to open the srvsvc pipe on a
+            // plain disk share, which fails. So drop any attached share first;
+            // this happens whenever you navigate back up to the root.
+            if attachedShare != nil {
+                _ = try? await client.disconnectShare()
+                attachedShare = nil
+            }
+            let shares: [Share]
+            do {
+                shares = try await client.listShares()
+            } catch {
+                throw Self.shareListingFailure(error, host: connection.host)
+            }
             return shares
                 .filter { !$0.type.contains(.ipc) && !$0.type.contains(.printQueue) }
                 .map { share in
@@ -220,6 +235,20 @@ public actor SMBTransferClient: TransferClient {
     /// mix of transport and credential problems. Reporting a dropped connection
     /// as "Authentication failed" sends you hunting for a password problem that
     /// isn't there, so split the two apart.
+    /// Share enumeration is the one operation that isn't plain file I/O: it opens
+    /// the `srvsvc` named pipe on `IPC$` and speaks DCE/RPC over it. Plenty of
+    /// NAS firmware either refuses that or drops the connection outright, which
+    /// surfaces as a transport error rather than an SMB status. Either way the
+    /// answer is the same, so say so instead of leaking a raw NWError.
+    private static func shareListingFailure(_ error: Error, host: String) -> TransferError {
+        let detail = (error as? NWError)?.localizedDescription ?? error.localizedDescription
+        return .unsupported(
+            "\(host) wouldn’t list its shares (\(detail)). "
+            + "Some servers don’t allow browsing shares this way — "
+            + "set the share name in this connection’s settings to open it directly."
+        )
+    }
+
     private static func loginFailure(_ error: Error, host: String, port: Int) -> TransferError {
         if let networkError = error as? NWError {
             return .connectionFailed(

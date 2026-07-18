@@ -22,9 +22,6 @@ let package = Package(
     ],
     dependencies: [
         // Pure-Swift SMB2/3 client (MIT). No C linkage needed.
-        // Fetched over SSH so the Bitwarden ssh-agent handles GitHub auth;
-        // see the github.com block in ~/.ssh/config, which pins IdentityAgent
-        // so Xcode's git finds the agent without $SSH_AUTH_SOCK.
         .package(url: "git@github.com:kishikawakatsumi/SMBClient.git", from: "0.3.1"),
     ],
     targets: [
