@@ -23,6 +23,11 @@ func usageAndExit() -> Never {
       rc-smoke ftp  <host> <port> <user> password:<pw>       [remotePath]
       rc-smoke ftp  <host> <port> -      anonymous           [remotePath]
       rc-smoke smb  <host> <port> <user> password:<pw> <share> [remotePath]
+      rc-smoke smb  <host> <port> <user> password:<pw> -       (lists all shares)
+
+    Environment:
+      RC_SUDO=1              list via sudo on an SSH exec channel (SFTP only)
+      RC_SUDO_PASSWORD=<pw>  password for sudo, when it isn't passwordless
     """
     FileHandle.standardError.write(Data((text + "\n").utf8))
     exit(2)
@@ -66,7 +71,8 @@ func parse() -> (Connection, String?, String?) {
     var pathArgIndex = 5
     if proto == .smb {
         guard args.count >= 6 else { usageAndExit() }
-        share = args[5]
+        // "-" means no share: browse the server's share list at the root.
+        share = args[5] == "-" ? nil : args[5]
         pathArgIndex = 6
     }
     let remotePath = args.count > pathArgIndex ? args[pathArgIndex] : ""
@@ -102,15 +108,35 @@ func run() async {
         } else {
             start = try await client.home()
         }
-        print("  connected. listing \"\(start)\":\n")
-        let entries = try await client.list(start).sortedForBrowser()
+        // RC_SUDO=1 exercises the elevated (sudo over an SSH exec channel) path.
+        // RC_SUDO_PASSWORD supplies the password when sudo isn't passwordless.
+        let wantsSudo = ProcessInfo.processInfo.environment["RC_SUDO"] == "1"
+        let entries: [FileEntry]
+        if wantsSudo, let elevatable = client as? ElevatableClient {
+            if let password = ProcessInfo.processInfo.environment["RC_SUDO_PASSWORD"], !password.isEmpty {
+                await elevatable.cacheSudoPassword(password)
+            }
+            try await elevatable.verifySudo()
+            print("  sudo verified. listing \"\(start)\" as root:\n")
+            entries = try await elevatable.elevatedList(start).sortedForBrowser()
+        } else {
+            if wantsSudo { print("  (RC_SUDO set, but \(connection.proto.displayName) can't elevate)") }
+            print("  connected. listing \"\(start)\":\n")
+            entries = try await client.list(start).sortedForBrowser()
+        }
         if entries.isEmpty {
             print("  (empty)")
         }
         for entry in entries {
             let kind = entry.isDirectory ? "d" : (entry.isSymlink ? "l" : "-")
             let size = entry.isDirectory ? "" : FileManager.sizeStringSmoke(entry.size)
-            print(String(format: "  %@ %10@  %@", kind, size as NSString, entry.name))
+            let mode = entry.permissionString ?? "---------"
+            let owner = [entry.owner, entry.group].compactMap { $0 }.joined(separator: ":")
+            let flag = entry.isHidden ? "H" : " "
+            print(String(
+                format: "  %@%@ %@ %8@  %-12@ %@",
+                kind, mode, flag, size as NSString, owner as NSString, entry.name
+            ))
         }
         await client.disconnect()
         print("\n✓ OK — \(entries.count) item(s)")

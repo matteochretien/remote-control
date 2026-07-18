@@ -250,7 +250,10 @@ public final class FTPClient: TransferClient, @unchecked Sendable {
                 isDirectory: isDir,
                 isSymlink: isLink,
                 size: size,
-                modified: nil
+                modified: nil,
+                permissions: FileEntry.modeBits(fromListingField: fields[0]),
+                owner: fields[2],
+                group: fields[3]
             ))
         }
         return entries

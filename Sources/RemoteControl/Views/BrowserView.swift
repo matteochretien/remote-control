@@ -1,81 +1,135 @@
 import SwiftUI
 import RemoteControlKit
 
+/// The two-pane browser. Below `Theme.singlePaneThreshold` it collapses to a
+/// single pane with a switcher, so shrinking the window narrows the layout
+/// instead of clipping the right-hand side.
 struct BrowserView: View {
     @Bindable var model: AppModel
     @State private var showTransfers = false
+    @State private var visiblePane = 0
 
     var body: some View {
-        VStack(spacing: 0) {
-            HSplitView {
-                FileBrowserPane(model: model.localPane)
-                    .frame(minWidth: 320)
-                if let remote = model.remotePane {
-                    FileBrowserPane(model: remote)
-                        .frame(minWidth: 320)
+        GeometryReader { proxy in
+            let isNarrow = proxy.size.width < Theme.singlePaneThreshold
+            VStack(spacing: 0) {
+                if isNarrow {
+                    narrowLayout
+                } else {
+                    wideLayout
                 }
+                transferBar(compact: isNarrow)
             }
-            transferBar
         }
     }
 
-    private var canDownload: Bool { model.remotePane?.selectedEntries.contains { !$0.isDirectory } ?? false }
+    // MARK: - Layouts
 
-    private var transferBar: some View {
-        GlassEffectContainer(spacing: 14) {
-            HStack(spacing: 14) {
-                Button {
-                    Task { await model.uploadSelection() }
-                } label: {
-                    Label("Upload", systemImage: "arrow.right.circle.fill")
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                }
-                .buttonStyle(.glassProminent)
-                .disabled(!(model.localPane.selectedEntries.contains { !$0.isDirectory }))
-                .help("Upload the selected local files to the remote folder")
-
-                Button {
-                    Task { await model.downloadSelection() }
-                } label: {
-                    Label("Download", systemImage: "arrow.left.circle.fill")
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                }
-                .buttonStyle(.glassProminent)
-                .disabled(!canDownload)
-                .help("Download the selected remote files to the local folder")
-
-                Spacer()
-
-                if model.transfers.hasActivity {
-                    ProgressView().controlSize(.small)
-                }
-
-                Button {
-                    showTransfers.toggle()
-                } label: {
-                    Label("Transfers", systemImage: "arrow.up.arrow.down")
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                }
-                .buttonStyle(.glass)
-                .badge(model.transfers.items.count)
-                .popover(isPresented: $showTransfers, arrowEdge: .bottom) {
-                    TransferPanel(queue: model.transfers)
-                }
-
-                Button {
-                    Task { await model.disconnect() }
-                } label: {
-                    Label("Disconnect", systemImage: "xmark.circle")
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                }
-                .buttonStyle(.glass)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+    private var wideLayout: some View {
+        HSplitView {
+            FileBrowserPane(app: model, pane: model.leftPane)
+                .frame(minWidth: 260)
+            FileBrowserPane(app: model, pane: model.rightPane)
+                .frame(minWidth: 260)
         }
-        .padding(12)
+    }
+
+    private var narrowLayout: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $visiblePane) {
+                Text(model.leftPane.title).tag(0)
+                Text(model.rightPane.title).tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+
+            FileBrowserPane(
+                app: model,
+                pane: visiblePane == 0 ? model.leftPane : model.rightPane
+            )
+        }
+    }
+
+    // MARK: - Transfer bar
+
+    private func transferBar(compact: Bool) -> some View {
+        let leftSelected = !model.leftPane.selectedEntries.isEmpty
+        let rightSelected = !model.rightPane.selectedEntries.isEmpty
+
+        return HStack(spacing: 10) {
+            Button {
+                Task { await model.transferSelection(from: model.leftPane) }
+            } label: {
+                AdaptiveLabel("To \(model.rightPane.title)",
+                              systemImage: "arrow.right", iconOnly: compact)
+            }
+            .buttonStyle(.glassProminent)
+            .disabled(!leftSelected)
+            .help("Copy the left pane’s selection to \(model.rightPane.title)")
+
+            Button {
+                Task { await model.transferSelection(from: model.rightPane) }
+            } label: {
+                AdaptiveLabel("To \(model.leftPane.title)",
+                              systemImage: "arrow.left", iconOnly: compact)
+            }
+            .buttonStyle(.glassProminent)
+            .disabled(!rightSelected)
+            .help("Copy the right pane’s selection to \(model.leftPane.title)")
+
+            Spacer(minLength: 8)
+
+            if model.transfers.hasActivity {
+                ProgressView().controlSize(.small)
+            }
+
+            Button {
+                showTransfers.toggle()
+            } label: {
+                AdaptiveLabel("Transfers",
+                              systemImage: "arrow.up.arrow.down", iconOnly: compact)
+            }
+            .buttonStyle(.glass)
+            .badge(model.transfers.activeCount)
+            .popover(isPresented: $showTransfers, arrowEdge: .bottom) {
+                TransferPanel(queue: model.transfers)
+            }
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .floatingBar(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(10)
     }
 }
+
+/// A label that drops its title when the bar is too narrow to spell things out.
+struct AdaptiveLabel: View {
+    let title: String
+    let systemImage: String
+    let iconOnly: Bool
+
+    init(_ title: String, systemImage: String, iconOnly: Bool) {
+        self.title = title
+        self.systemImage = systemImage
+        self.iconOnly = iconOnly
+    }
+
+    var body: some View {
+        Group {
+            if iconOnly {
+                Label(title, systemImage: systemImage).labelStyle(.iconOnly)
+            } else {
+                Label(title, systemImage: systemImage)
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+}
+
+// MARK: - Transfer panel
 
 struct TransferPanel: View {
     @Bindable var queue: TransferQueue
@@ -108,7 +162,7 @@ struct TransferPanel: View {
                 .frame(maxHeight: 320)
             }
         }
-        .frame(width: 360)
+        .frame(width: 380)
     }
 }
 
@@ -117,11 +171,15 @@ struct TransferRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: item.direction == .download ? "arrow.down" : "arrow.up")
+            Image(systemName: item.direction.symbol)
                 .foregroundStyle(.tint)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.name).lineLimit(1).truncationMode(.middle)
+                Text(item.route)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
                 switch item.state {
                 case .running:
                     ProgressView(value: item.progress)

@@ -62,5 +62,10 @@ let package = Package(
             dependencies: ["RemoteControlKit"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "RemoteControlKitTests",
+            dependencies: ["RemoteControlKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )

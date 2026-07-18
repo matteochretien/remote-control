@@ -2,114 +2,263 @@ import Foundation
 import Observation
 import RemoteControlKit
 
-/// Top-level application state: the saved-connection store, the two browser panes,
-/// the active remote session, and the transfer queue.
+/// Top-level application state: saved connections, every live session, the two
+/// browser panes, and the transfer queue.
 @MainActor
 @Observable
 final class AppModel {
-    enum ConnectionState: Equatable {
-        case disconnected
-        case connecting
-        case connected
-        case failed(String)
-    }
-
     let store = ConnectionStore()
     let transfers = TransferQueue()
+    let opener: RemoteFileOpener
 
-    let localPane: PaneModel
-    var remotePane: PaneModel?
+    /// Every server currently connected or connecting. Panes point into this.
+    var sessions: [Session] = []
 
-    var activeConnection: Connection?
-    var connectionState: ConnectionState = .disconnected
+    let leftPane: PaneModel
+    let rightPane: PaneModel
 
-    // Editor sheet state
+    // Sheet / overlay state
     var editingConnection: Connection?
+    var inspecting: InspectionTarget?
+    var quickLookURL: URL?
+    var alertMessage: String?
+
+    /// A file whose properties are on screen, with the pane it came from.
+    struct InspectionTarget: Identifiable {
+        let entry: FileEntry
+        let paneTitle: String
+        let isLocal: Bool
+        var id: String { entry.id }
+    }
 
     init() {
-        localPane = PaneModel(localTitle: "This Mac", startPath: LocalFileSystem.homeDirectory)
+        let opener = RemoteFileOpener(transfers: transfers)
+        self.opener = opener
+        leftPane = PaneModel(label: "Left", startPath: LocalFileSystem.homeDirectory)
+        rightPane = PaneModel(label: "Right", startPath: LocalFileSystem.homeDirectory)
     }
+
+    var panes: [PaneModel] { [leftPane, rightPane] }
 
     func loadInitial() async {
-        await localPane.load()
+        await leftPane.load()
+        await rightPane.load()
     }
 
-    // MARK: - Connection lifecycle
+    // MARK: - Sessions
 
+    func session(_ id: UUID) -> Session? {
+        sessions.first { $0.id == id }
+    }
+
+    func state(for connection: Connection) -> Session.State? {
+        session(connection.id)?.state
+    }
+
+    /// Connect a saved server, leaving any other sessions untouched, and show it
+    /// in whichever pane makes sense.
     func connect(_ connection: Connection) async {
-        await disconnect()
-        activeConnection = connection
-        connectionState = .connecting
+        // Already up? Just reveal it.
+        if let existing = session(connection.id), existing.state.isConnected {
+            await reveal(existing)
+            return
+        }
+
+        let session = Session(connection: connection)
+        sessions.removeAll { $0.id == connection.id }
+        sessions.append(session)
 
         let secret = store.secret(for: connection)
         let client = TransferClientFactory.make(for: connection, secret: secret)
         do {
             try await client.connect()
-            let start = (try? await client.home()) ?? connection.effectiveStartPath
-            let pane = PaneModel(
-                remote: client,
-                title: connection.name.isEmpty ? connection.host : connection.name,
-                startPath: start
-            )
-            remotePane = pane
-            connectionState = .connected
-            await pane.load()
+            session.client = client
+            session.startPath = (try? await client.home()) ?? connection.effectiveStartPath
+            session.state = .connected
+            await reveal(session)
         } catch {
-            connectionState = .failed((error as? TransferError)?.errorDescription ?? error.localizedDescription)
-            remotePane = nil
+            let message = PaneModel.message(error)
+            session.state = .failed(message)
+            alertMessage = "Couldn’t connect to \(session.displayName).\n\n\(message)"
         }
     }
 
-    func disconnect() async {
-        if let remotePane, case .remote(let client) = remotePane.backing {
-            await client.disconnect()
+    /// Point a pane at a freshly connected session — preferring one that's still
+    /// on the local disk so an existing remote pane isn't stolen.
+    private func reveal(_ session: Session) async {
+        let target: PaneModel
+        if rightPane.source == .local {
+            target = rightPane
+        } else if leftPane.source == .local {
+            target = leftPane
+        } else {
+            target = rightPane
         }
-        remotePane = nil
-        activeConnection = nil
-        connectionState = .disconnected
+        await select(.session(session.id), in: target)
+    }
+
+    func disconnect(_ session: Session) async {
+        if let client = session.client { await client.disconnect() }
+        opener.stopWatching(sessionID: session.id)
+        sessions.removeAll { $0.id == session.id }
+        for pane in panes where pane.source == .session(session.id) {
+            await pane.fallBackToLocal()
+        }
+    }
+
+    func disconnectAll() async {
+        for session in sessions { await disconnect(session) }
+    }
+
+    // MARK: - Pane sources
+
+    /// Switch a pane to the local disk or a connected session.
+    func select(_ source: PaneSource, in pane: PaneModel) async {
+        switch source {
+        case .local:
+            await pane.setSource(.local, access: .local, title: "This Mac",
+                                 defaultPath: LocalFileSystem.homeDirectory)
+        case .session(let id):
+            guard let session = session(id), let access = session.access() else { return }
+            await pane.setSource(source, access: access, title: session.displayName,
+                                 defaultPath: session.startPath)
+        }
+    }
+
+    /// Sources offered in a pane's picker: this Mac plus every live session.
+    var availableSources: [(source: PaneSource, title: String, symbol: String)] {
+        var options: [(PaneSource, String, String)] = [(.local, "This Mac", "desktopcomputer")]
+        for session in sessions where session.state.isConnected {
+            options.append((.session(session.id), session.displayName, session.connection.proto.symbol))
+        }
+        return options.map { (source: $0.0, title: $0.1, symbol: $0.2) }
+    }
+
+    func other(than pane: PaneModel) -> PaneModel {
+        pane === leftPane ? rightPane : leftPane
     }
 
     // MARK: - Transfers
 
-    func downloadSelection() async {
-        guard let remotePane, case .remote(let client) = remotePane.backing else { return }
-        let localDir = localPane.path
-        let files = remotePane.selectedEntries.filter { !$0.isDirectory }
-        for entry in files {
-            let dest = URL(fileURLWithPath: (localDir as NSString).appendingPathComponent(entry.name))
-            let id = transfers.begin(name: entry.name, direction: .download)
-            do {
-                try await client.download(remote: entry.path, to: dest) { [weak self] p in
-                    Task { @MainActor in self?.transfers.update(id, progress: p) }
-                }
-                transfers.finish(id, state: .completed)
-            } catch {
-                transfers.finish(id, state: .failed(Self.message(error)))
-            }
-        }
-        await localPane.load()
+    /// Copy (or move) a pane's selection to the opposite pane's folder.
+    func transferSelection(from source: PaneModel, move: Bool = false) async {
+        let destination = other(than: source)
+        await transfer(source.selectedEntries, from: source, to: destination, move: move)
     }
 
-    func uploadSelection() async {
-        guard let remotePane, case .remote(let client) = remotePane.backing else { return }
-        let remoteDir = remotePane.path
-        let files = localPane.selectedEntries.filter { !$0.isDirectory }
-        for entry in files {
-            let dest = RemotePath.join(remoteDir, entry.name)
-            let id = transfers.begin(name: entry.name, direction: .upload)
+    /// Copy (or move) specific entries between panes.
+    func transfer(
+        _ entries: [FileEntry],
+        from source: PaneModel,
+        to destination: PaneModel,
+        move: Bool
+    ) async {
+        guard !entries.isEmpty else { return }
+        guard source !== destination else {
+            alertMessage = "Pick a different folder in the other pane first."
+            return
+        }
+
+        let sourceAccess = source.access
+        let destinationAccess = destination.access
+        let destinationDirectory = destination.path
+        let route = "\(source.title) → \(destination.title)"
+        let direction: TransferQueue.Direction =
+            destinationAccess.isLocal ? .download : (sourceAccess.isLocal ? .upload : .copy)
+
+        let plan: TransferPlan
+        do {
+            plan = try await TransferEngine.plan(
+                entries, from: sourceAccess, to: destinationAccess,
+                destinationDirectory: destinationDirectory, move: move
+            )
+        } catch {
+            alertMessage = PaneModel.message(error)
+            return
+        }
+        guard !plan.isEmpty else { return }
+
+        await TransferEngine.createDirectories(for: plan, on: destinationAccess)
+
+        var allSucceeded = true
+        for file in plan.files {
+            let ticket = transfers.begin(name: file.name, route: route, direction: direction)
             do {
-                try await client.upload(local: URL(fileURLWithPath: entry.path), to: dest) { [weak self] p in
-                    Task { @MainActor in self?.transfers.update(id, progress: p) }
+                try await TransferEngine.copyFile(
+                    file, from: sourceAccess, to: destinationAccess
+                ) { [weak self] fraction in
+                    Task { @MainActor in self?.transfers.update(ticket, progress: fraction) }
                 }
-                transfers.finish(id, state: .completed)
+                transfers.finish(ticket, state: .completed)
             } catch {
-                transfers.finish(id, state: .failed(Self.message(error)))
+                allSucceeded = false
+                transfers.finish(ticket, state: .failed(PaneModel.message(error)))
             }
         }
-        await remotePane.load()
+
+        // Only unlink the originals once every file landed.
+        if move && allSucceeded {
+            do {
+                try await TransferEngine.removeSources(of: plan, from: sourceAccess)
+            } catch {
+                alertMessage = "Copied, but couldn’t remove the originals: \(PaneModel.message(error))"
+            }
+            await source.load()
+        }
+        await destination.load()
     }
 
-    private static func message(_ error: Error) -> String {
-        (error as? TransferError)?.errorDescription ?? error.localizedDescription
+    // MARK: - Opening files
+
+    func openInDefaultApp(_ entry: FileEntry, from pane: PaneModel) async {
+        guard !entry.isDirectory else {
+            await pane.open(entry)
+            return
+        }
+        let sessionID: UUID? = {
+            if case .session(let id) = pane.source { return id }
+            return nil
+        }()
+        await opener.open(entry, access: pane.access, route: pane.title, sessionID: sessionID)
+        if let error = opener.lastError {
+            alertMessage = error
+            opener.lastError = nil
+        }
+    }
+
+    func quickLook(_ entry: FileEntry, from pane: PaneModel) async {
+        guard !entry.isDirectory else { return }
+        do {
+            quickLookURL = try await opener.previewURL(for: entry, access: pane.access)
+        } catch {
+            alertMessage = PaneModel.message(error)
+        }
+    }
+
+    func inspect(_ entry: FileEntry, from pane: PaneModel) {
+        inspecting = InspectionTarget(entry: entry, paneTitle: pane.title, isLocal: pane.isLocal)
+    }
+
+    // MARK: - Connection testing
+
+    enum TestOutcome: Equatable {
+        case success(String)
+        case failure(String)
+    }
+
+    /// Try a draft connection without saving it: connect, resolve home, list it.
+    func testConnection(_ draft: Connection, secret: String?) async -> TestOutcome {
+        let client = TransferClientFactory.make(for: draft, secret: secret)
+        do {
+            try await client.connect()
+            let home = (try? await client.home()) ?? draft.effectiveStartPath
+            let entries = try await client.list(home)
+            await client.disconnect()
+            let count = entries.count
+            return .success("Connected. \(home) has \(count) item\(count == 1 ? "" : "s").")
+        } catch {
+            await client.disconnect()
+            return .failure(PaneModel.message(error))
+        }
     }
 }

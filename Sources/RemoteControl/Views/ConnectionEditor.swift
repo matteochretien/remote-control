@@ -11,6 +11,9 @@ struct ConnectionEditor: View {
     @State private var portText: String = ""
     @State private var showKeyImporter = false
 
+    @State private var isTesting = false
+    @State private var testOutcome: AppModel.TestOutcome?
+
     private let isNew: Bool
 
     init(model: AppModel, draft: Connection) {
@@ -22,6 +25,7 @@ struct ConnectionEditor: View {
     private var availableAuth: [AuthKind] { AuthKind.available(for: draft.proto) }
     private var needsSecret: Bool { draft.authKind == .password || draft.authKind == .keyFile }
     private var secretLabel: String { draft.authKind == .keyFile ? "Key passphrase" : "Password" }
+    private var canSubmit: Bool { !draft.host.isEmpty }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -44,6 +48,7 @@ struct ConnectionEditor: View {
                         if !AuthKind.available(for: newValue).contains(draft.authKind) {
                             draft.authKind = AuthKind.available(for: newValue).first ?? .password
                         }
+                        testOutcome = nil
                     }
                 }
 
@@ -54,9 +59,13 @@ struct ConnectionEditor: View {
                             if let p = Int(newValue.filter(\.isNumber)) { draft.port = p }
                         }
                     if draft.proto.usesShare {
-                        TextField("Share", text: shareBinding, prompt: Text("shared-folder"))
+                        TextField("Share", text: shareBinding, prompt: Text("Leave empty to browse all shares"))
+                        Text("With no share name, the root of the connection lists every share on the server.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    TextField("Start path", text: $draft.remotePath, prompt: Text(draft.proto == .smb ? "/" : "~ or /home/user"))
+                    TextField("Start path", text: $draft.remotePath,
+                              prompt: Text(draft.proto == .smb ? "/" : "~ or /home/user"))
                 }
 
                 Section("Authentication") {
@@ -92,26 +101,47 @@ struct ConnectionEditor: View {
                     }
 
                     if needsSecret {
-                        SecureField(secretLabel, text: $secret, prompt: Text(draft.authKind == .keyFile ? "Optional" : "Required"))
+                        SecureField(secretLabel, text: $secret,
+                                    prompt: Text(draft.authKind == .keyFile ? "Optional" : "Required"))
                     }
                 }
 
+                if let testOutcome {
+                    Section("Test") { testResult(testOutcome) }
+                }
             }
             .formStyle(.grouped)
+            .onChange(of: draft) { _, _ in testOutcome = nil }
 
             Divider()
             HStack {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
+
+                Button {
+                    Task { await test() }
+                } label: {
+                    if isTesting {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Testing…")
+                        }
+                    } else {
+                        Text("Test Connection")
+                    }
+                }
+                .disabled(!canSubmit || isTesting)
+                .help("Connect and list the start folder without saving")
+
                 Spacer()
                 Button(isNew ? "Add" : "Save") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.glassProminent)
-                    .disabled(draft.host.isEmpty)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSubmit)
             }
             .padding(20)
         }
-        .frame(width: 520, height: 620)
+        .frame(width: 540, height: 660)
         .onAppear {
             portText = String(draft.port)
             secret = model.store.secret(for: draft) ?? ""
@@ -121,8 +151,37 @@ struct ConnectionEditor: View {
         }
     }
 
+    @ViewBuilder
+    private func testResult(_ outcome: AppModel.TestOutcome) -> some View {
+        switch outcome {
+        case .success(let detail):
+            Label {
+                Text(detail)
+            } icon: {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+            .font(.callout)
+        case .failure(let detail):
+            Label {
+                Text(detail).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
+            }
+            .font(.callout)
+        }
+    }
+
     private var shareBinding: Binding<String> {
         Binding(get: { draft.shareName ?? "" }, set: { draft.shareName = $0 })
+    }
+
+    /// Test the draft as typed — including the password in the field, which may
+    /// not be what's in the Keychain yet.
+    private func test() async {
+        isTesting = true
+        testOutcome = nil
+        testOutcome = await model.testConnection(draft, secret: needsSecret ? secret : nil)
+        isTesting = false
     }
 
     private func save() {

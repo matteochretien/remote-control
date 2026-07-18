@@ -5,12 +5,17 @@ import Foundation
 public typealias ProgressHandler = @Sendable (Double) -> Void
 
 /// Errors surfaced by the protocol clients.
-public enum TransferError: LocalizedError, Sendable {
+public enum TransferError: LocalizedError, Sendable, Equatable {
     case connectionFailed(String)
     case authenticationFailed(String)
     case operationFailed(String)
     case notConnected
     case unsupported(String)
+    /// The server refused the operation for lack of privileges. The UI turns this
+    /// into an offer to retry with `sudo` on protocols that support elevation.
+    case permissionDenied(String)
+    /// `sudo` on the server wants a password we don't have yet.
+    case sudoPasswordRequired
 
     public var errorDescription: String? {
         switch self {
@@ -19,6 +24,8 @@ public enum TransferError: LocalizedError, Sendable {
         case .operationFailed(let m): return m
         case .notConnected: return "Not connected."
         case .unsupported(let m): return "Unsupported: \(m)"
+        case .permissionDenied(let m): return "Permission denied: \(m)"
+        case .sudoPasswordRequired: return "An administrator password is required."
         }
     }
 }
@@ -42,6 +49,26 @@ public protocol TransferClient: Sendable {
     func disconnect() async
 }
 
+/// A client that can retry failed operations with elevated privileges.
+///
+/// Only SFTP implements this: the SFTP subsystem itself has no notion of `sudo`,
+/// so the implementation opens a parallel SSH *exec* channel and shells out.
+public protocol ElevatableClient: TransferClient {
+    /// True once a sudo password is cached, or once passwordless sudo is confirmed.
+    func canElevate() async -> Bool
+    /// Cache a sudo password for the lifetime of this session (memory only).
+    func cacheSudoPassword(_ password: String) async
+    /// Verify that sudo works — with the cached password, or passwordless.
+    /// Throws `.sudoPasswordRequired` when a password is needed and none is cached.
+    func verifySudo() async throws
+    func elevatedList(_ path: String) async throws -> [FileEntry]
+    func elevatedDownload(remote: String, to local: URL, progress: ProgressHandler?) async throws
+    func elevatedUpload(local: URL, to remote: String, progress: ProgressHandler?) async throws
+    func elevatedMakeDirectory(_ path: String) async throws
+    func elevatedRemove(_ entry: FileEntry) async throws
+    func elevatedRename(_ from: String, to newPath: String) async throws
+}
+
 /// Builds the right client for a connection. `secret` is the password or key
 /// passphrase resolved from the Keychain (nil for agent/anonymous auth).
 public enum TransferClientFactory {
@@ -53,4 +80,3 @@ public enum TransferClientFactory {
         }
     }
 }
-

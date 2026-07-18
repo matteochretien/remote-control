@@ -23,13 +23,21 @@ struct RemoteControlApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(model: model)
-                .frame(minWidth: 960, minHeight: 600)
         }
-        .windowStyle(.hiddenTitleBar)
+        // A standard title bar keeps the sidebar toggle available, so a narrow
+        // window can always get the server list back.
+        .defaultSize(width: 1120, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Connection…") { model.editingConnection = .init() }
                     .keyboardShortcut("n")
+            }
+            CommandGroup(after: .sidebar) {
+                Divider()
+                Button("Disconnect All") {
+                    Task { await model.disconnectAll() }
+                }
+                .disabled(model.sessions.isEmpty)
             }
         }
     }

@@ -3,18 +3,31 @@ import SMBClient
 
 /// SMB2/3 client backed by the pure-Swift SMBClient package.
 ///
-/// SMB addresses a named share; browsing paths are relative to that share.
-/// Displayed paths are absolute ("/dir/file"); they are converted to
-/// share-relative form when talking to the library.
+/// Two browsing modes:
+///  • **Share configured** — paths are relative to that one share, and "/" is its
+///    root, exactly like a normal remote filesystem.
+///  • **No share configured** — "/" lists the server's shares as folders, and the
+///    first path component selects one. The tree connection is switched lazily as
+///    you navigate between shares.
 public actor SMBTransferClient: TransferClient {
     private let connection: RemoteControlShared.Connection
     private let password: String?
     private var client: SMBClient?
 
+    /// The share pinned by the connection settings, if any.
+    private let fixedShare: String?
+    /// The share currently tree-connected.
+    private var attachedShare: String?
+
     public init(connection: RemoteControlShared.Connection, password: String?) {
         self.connection = connection
         self.password = password
+        let configured = connection.shareName?.trimmingCharacters(in: .whitespaces)
+        self.fixedShare = (configured?.isEmpty ?? true) ? nil : configured
     }
+
+    /// True when the root of this connection lists shares rather than files.
+    private var browsesShares: Bool { fixedShare == nil }
 
     // MARK: - TransferClient
 
@@ -28,22 +41,46 @@ public actor SMBTransferClient: TransferClient {
         } catch {
             throw TransferError.authenticationFailed(error.localizedDescription)
         }
-        guard let share = connection.shareName, !share.isEmpty else {
-            throw TransferError.operationFailed("No SMB share name configured for this connection.")
-        }
-        do {
-            _ = try await client.connectShare(share)
-        } catch {
-            throw TransferError.connectionFailed("Could not connect to share \"\(share)\": \(error.localizedDescription)")
-        }
         self.client = client
+
+        // With a pinned share, attach now so a bad share name fails fast.
+        if let fixedShare {
+            do {
+                _ = try await client.connectShare(fixedShare)
+                attachedShare = fixedShare
+            } catch {
+                self.client = nil
+                throw TransferError.connectionFailed(
+                    "Could not connect to share \"\(fixedShare)\": \(error.localizedDescription)"
+                )
+            }
+        }
     }
 
     public func home() async throws -> String { "/" }
 
     public func list(_ path: String) async throws -> [FileEntry] {
         let client = try requireClient()
-        let files = try await client.listDirectory(path: relative(path))
+        let location = try resolve(path)
+
+        guard let share = location.share else {
+            // Root of a share-browsing connection: enumerate the shares.
+            let shares = try await client.listShares()
+            return shares
+                .filter { !$0.type.contains(.ipc) && !$0.type.contains(.printQueue) }
+                .map { share in
+                    FileEntry(
+                        path: "/" + share.name,
+                        name: share.name,
+                        isDirectory: true,
+                        // Administrative shares (C$, ADMIN$) read as hidden.
+                        isHidden: share.name.hasSuffix("$")
+                    )
+                }
+        }
+
+        try await attach(share, on: client)
+        let files = try await client.listDirectory(path: location.relative)
         return files.compactMap { file in
             if file.name == "." || file.name == ".." { return nil }
             return FileEntry(
@@ -52,15 +89,19 @@ public actor SMBTransferClient: TransferClient {
                 isDirectory: file.isDirectory,
                 isSymlink: false,
                 size: file.size,
-                modified: file.lastWriteTime
+                modified: file.lastWriteTime,
+                // SMB has DOS attributes, not POSIX modes, so permissions stay nil.
+                isHidden: file.isHidden || file.name.hasPrefix(".")
             )
         }
     }
 
     public func download(remote: String, to local: URL, progress: ProgressHandler?) async throws {
         let client = try requireClient()
+        let location = try requireFile(remote)
+        try await attach(location.share, on: client)
         try await client.download(
-            path: relative(remote),
+            path: location.relative,
             localPath: local,
             overwrite: true,
             progressHandler: { fraction in progress?(fraction) }
@@ -70,10 +111,12 @@ public actor SMBTransferClient: TransferClient {
 
     public func upload(local: URL, to remote: String, progress: ProgressHandler?) async throws {
         let client = try requireClient()
+        let location = try requireFile(remote)
+        try await attach(location.share, on: client)
         let total = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? Int64 ?? 0) ?? 0
         try await client.upload(
             localPath: local,
-            remotePath: relative(remote),
+            remotePath: location.relative,
             progressHandler: { _, _, bytesSent in
                 if total > 0 { progress?(min(1.0, Double(bytesSent) / Double(total))) }
             }
@@ -83,41 +126,92 @@ public actor SMBTransferClient: TransferClient {
 
     public func makeDirectory(_ path: String) async throws {
         let client = try requireClient()
-        try await client.createDirectory(path: relative(path))
+        let location = try requireFile(path)
+        try await attach(location.share, on: client)
+        try await client.createDirectory(path: location.relative)
     }
 
     public func remove(_ entry: FileEntry) async throws {
         let client = try requireClient()
+        let location = try requireFile(entry.path)
+        try await attach(location.share, on: client)
         if entry.isDirectory {
-            try await client.deleteDirectory(path: relative(entry.path))
+            try await client.deleteDirectory(path: location.relative)
         } else {
-            try await client.deleteFile(path: relative(entry.path))
+            try await client.deleteFile(path: location.relative)
         }
     }
 
     public func rename(_ from: String, to newPath: String) async throws {
         let client = try requireClient()
-        try await client.rename(from: relative(from), to: relative(newPath))
+        let source = try requireFile(from)
+        let target = try requireFile(newPath)
+        guard source.share == target.share else {
+            throw TransferError.unsupported("Renaming across SMB shares isn't supported.")
+        }
+        try await attach(source.share, on: client)
+        try await client.rename(from: source.relative, to: target.relative)
     }
 
     public func disconnect() async {
         guard let client else { return }
-        _ = try? await client.disconnectShare()
+        if attachedShare != nil { _ = try? await client.disconnectShare() }
         _ = try? await client.logoff()
         self.client = nil
+        attachedShare = nil
     }
 
-    // MARK: - Helpers
+    // MARK: - Path resolution
+
+    /// Where a displayed path lives: which share, and the share-relative path.
+    /// `share` is nil only for the root of a share-browsing connection.
+    private struct Location {
+        var share: String?
+        var relative: String
+    }
+
+    private func resolve(_ path: String) throws -> Location {
+        var trimmed = path
+        while trimmed.hasPrefix("/") { trimmed.removeFirst() }
+
+        if let fixedShare {
+            return Location(share: fixedShare, relative: trimmed)
+        }
+        guard !trimmed.isEmpty else { return Location(share: nil, relative: "") }
+        let parts = trimmed.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        return Location(
+            share: String(parts[0]),
+            relative: parts.count > 1 ? String(parts[1]) : ""
+        )
+    }
+
+    /// Like `resolve`, but rejects the share-list root for operations that need a
+    /// real file (you can't upload into the list of shares).
+    private func requireFile(_ path: String) throws -> (share: String, relative: String) {
+        let location = try resolve(path)
+        guard let share = location.share else {
+            throw TransferError.unsupported("Choose a share first — the root only lists shares.")
+        }
+        return (share, location.relative)
+    }
+
+    /// Switch the tree connection to `share` if it isn't the current one.
+    private func attach(_ share: String, on client: SMBClient) async throws {
+        guard attachedShare != share else { return }
+        if attachedShare != nil { _ = try? await client.disconnectShare() }
+        do {
+            _ = try await client.connectShare(share)
+            attachedShare = share
+        } catch {
+            attachedShare = nil
+            throw TransferError.connectionFailed(
+                "Could not connect to share \"\(share)\": \(error.localizedDescription)"
+            )
+        }
+    }
 
     private func requireClient() throws -> SMBClient {
         guard let client else { throw TransferError.notConnected }
         return client
-    }
-
-    /// Convert an absolute display path to a share-relative path.
-    private func relative(_ path: String) -> String {
-        var p = path
-        while p.hasPrefix("/") { p.removeFirst() }
-        return p
     }
 }

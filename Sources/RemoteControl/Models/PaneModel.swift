@@ -2,43 +2,99 @@ import Foundation
 import Observation
 import RemoteControlKit
 
-/// Drives one side of the two-pane browser. A pane is backed either by the local
-/// filesystem or by a connected remote `TransferClient`; both surface the same
-/// `FileEntry` model so the view is identical for either side.
+/// Drives one side of the two-pane browser.
+///
+/// A pane isn't pinned to "local" or "remote": it points at a `PaneSource`, which
+/// the user can switch at any time between this Mac and any connected server.
+/// That's what makes server-to-server transfers work — set one pane to each.
 @MainActor
 @Observable
-final class PaneModel {
-    enum Backing {
-        case local
-        case remote(TransferClient)
+final class PaneModel: Identifiable {
+    /// What a permission failure was trying to do, so we can retry it elevated.
+    enum PendingElevation: Equatable {
+        case listing(String)
     }
 
-    let backing: Backing
-    let isLocal: Bool
+    let id = UUID()
+    /// Which side of the window this is; only used for labels.
+    let label: String
+
+    private(set) var source: PaneSource = .local
+    private(set) var access: FileAccess = .local
     var title: String
 
     var path: String
-    var entries: [FileEntry] = []
+    /// Everything the server returned, before hidden-file filtering.
+    private(set) var entries: [FileEntry] = []
     var selection: Set<String> = []
+    var showHiddenFiles = false
     var isLoading = false
     var errorMessage: String?
 
-    init(localTitle: String, startPath: String) {
-        self.backing = .local
-        self.isLocal = true
-        self.title = localTitle
+    /// Set when a listing failed with permission denied on a protocol that can
+    /// elevate; the pane shows an offer to retry as administrator.
+    var pendingElevation: PendingElevation?
+    /// True while the sudo password sheet should be up.
+    var isAskingForSudoPassword = false
+    /// Once on, every operation in this pane goes through sudo.
+    private(set) var isElevated = false
+
+    /// Per-source path memory, so switching a pane back restores where you were.
+    private var rememberedPaths: [PaneSource: String] = [:]
+
+    init(label: String, startPath: String) {
+        self.label = label
+        self.title = "This Mac"
         self.path = startPath
     }
 
-    init(remote client: TransferClient, title: String, startPath: String) {
-        self.backing = .remote(client)
-        self.isLocal = false
-        self.title = title
-        self.path = startPath
+    /// Entries after hidden-file filtering and sorting — what the list renders.
+    var visibleEntries: [FileEntry] {
+        entries.visible(showingHidden: showHiddenFiles).sortedForBrowser()
     }
 
     var selectedEntries: [FileEntry] {
-        entries.filter { selection.contains($0.id) }
+        visibleEntries.filter { selection.contains($0.id) }
+    }
+
+    var hiddenCount: Int { entries.count - entries.visible(showingHidden: false).count }
+    var isLocal: Bool { access.isLocal }
+    var canElevate: Bool { access.supportsElevation }
+
+    // MARK: - Source switching
+
+    /// Point this pane at a different endpoint, remembering the current location
+    /// so coming back lands where you left off.
+    func setSource(
+        _ newSource: PaneSource,
+        access newAccess: FileAccess,
+        title newTitle: String,
+        defaultPath: String
+    ) async {
+        guard newSource != source else { return }
+        rememberedPaths[source] = path
+
+        source = newSource
+        access = newAccess
+        title = newTitle
+        isElevated = false
+        pendingElevation = nil
+        selection = []
+        path = rememberedPaths[newSource] ?? defaultPath
+        await load()
+    }
+
+    /// Drop back to the local disk — used when the session a pane points at closes.
+    func fallBackToLocal() async {
+        rememberedPaths[source] = path
+        source = .local
+        access = .local
+        title = "This Mac"
+        isElevated = false
+        pendingElevation = nil
+        selection = []
+        path = rememberedPaths[.local] ?? LocalFileSystem.homeDirectory
+        await load()
     }
 
     // MARK: - Navigation
@@ -48,12 +104,19 @@ final class PaneModel {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            let listed = try await list(path)
-            entries = listed.sortedForBrowser()
+            entries = try await access.list(path)
+            pendingElevation = nil
             selection = []
         } catch {
             entries = []
-            errorMessage = (error as? TransferError)?.errorDescription ?? error.localizedDescription
+            // A permission failure is an offer, not a dead end: on SFTP we can
+            // retry the same listing through sudo.
+            if case TransferError.permissionDenied = error, access.supportsElevation, !isElevated {
+                pendingElevation = .listing(path)
+                errorMessage = nil
+            } else {
+                errorMessage = Self.message(error)
+            }
         }
     }
 
@@ -68,67 +131,90 @@ final class PaneModel {
     }
 
     func goUp() async {
-        let parent = isLocal
-            ? (path as NSString).deletingLastPathComponent
-            : RemotePath.parent(of: path)
+        let parent = access.parent(of: path)
         guard !parent.isEmpty, parent != path else { return }
         await navigate(to: parent)
     }
 
     func goHome() async {
-        if isLocal {
-            await navigate(to: LocalFileSystem.homeDirectory)
-        } else if case .remote(let client) = backing {
-            let home = (try? await client.home()) ?? path
-            await navigate(to: home)
+        let home = (try? await access.home()) ?? path
+        await navigate(to: home)
+    }
+
+    // MARK: - Elevation
+
+    /// User accepted the offer to retry as administrator.
+    func requestElevation() async {
+        if await access.hasElevationCredentials() {
+            await applyElevation()
+        } else {
+            isAskingForSudoPassword = true
         }
+    }
+
+    /// User supplied a sudo password.
+    func submitSudoPassword(_ password: String) async {
+        isAskingForSudoPassword = false
+        do {
+            try await access.prepareElevation(password: password)
+            await applyElevation()
+        } catch {
+            errorMessage = Self.message(error)
+        }
+    }
+
+    private func applyElevation() async {
+        do {
+            try await access.prepareElevation(password: nil)
+        } catch TransferError.sudoPasswordRequired {
+            isAskingForSudoPassword = true
+            return
+        } catch {
+            errorMessage = Self.message(error)
+            return
+        }
+        isElevated = true
+        access.elevated = true
+        pendingElevation = nil
+        await load()
+    }
+
+    func dropElevation() async {
+        isElevated = false
+        access.elevated = false
+        await load()
+    }
+
+    /// Retry a mutating operation elevated when it failed for permissions.
+    /// Returns true if the caller should consider the error handled.
+    private func offerElevation(after error: Error) -> Bool {
+        guard case TransferError.permissionDenied = error,
+              access.supportsElevation, !isElevated else { return false }
+        pendingElevation = .listing(path)
+        return true
     }
 
     // MARK: - Mutations
 
     func makeDirectory(named name: String) async {
-        let full = isLocal
-            ? (path as NSString).appendingPathComponent(name)
-            : RemotePath.join(path, name)
-        await perform {
-            switch self.backing {
-            case .local: try LocalFileSystem.makeDirectory(full)
-            case .remote(let client): try await client.makeDirectory(full)
-            }
-        }
+        let full = access.join(path, name)
+        await perform { try await self.access.makeDirectory(full) }
     }
 
     func deleteSelected() async {
         let targets = selectedEntries
         await perform {
-            for entry in targets {
-                switch self.backing {
-                case .local: try LocalFileSystem.remove(entry)
-                case .remote(let client): try await client.remove(entry)
-                }
-            }
+            for entry in targets { try await self.access.removeRecursively(entry) }
         }
+    }
+
+    func delete(_ entry: FileEntry) async {
+        await perform { try await self.access.removeRecursively(entry) }
     }
 
     func rename(_ entry: FileEntry, to newName: String) async {
-        let newPath = isLocal
-            ? (path as NSString).appendingPathComponent(newName)
-            : RemotePath.join(path, newName)
-        await perform {
-            switch self.backing {
-            case .local: try LocalFileSystem.rename(entry.path, to: newPath)
-            case .remote(let client): try await client.rename(entry.path, to: newPath)
-            }
-        }
-    }
-
-    // MARK: - Backing dispatch
-
-    private func list(_ path: String) async throws -> [FileEntry] {
-        switch backing {
-        case .local: return try LocalFileSystem.list(path)
-        case .remote(let client): return try await client.list(path)
-        }
+        let newPath = access.join(access.parent(of: entry.path), newName)
+        await perform { try await self.access.rename(entry.path, to: newPath) }
     }
 
     /// Run a mutating operation, surface any error, then refresh the listing.
@@ -137,8 +223,14 @@ final class PaneModel {
         do {
             try await work()
         } catch {
-            errorMessage = (error as? TransferError)?.errorDescription ?? error.localizedDescription
+            if !offerElevation(after: error) {
+                errorMessage = Self.message(error)
+            }
         }
         await load()
+    }
+
+    static func message(_ error: Error) -> String {
+        (error as? TransferError)?.errorDescription ?? error.localizedDescription
     }
 }

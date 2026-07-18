@@ -5,124 +5,141 @@ struct ConnectionSidebar: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        ZStack {
-            AppBackground().opacity(0.6)
-            VStack(spacing: 0) {
-                header
-                if model.store.connections.isEmpty {
-                    emptyState
-                } else {
-                    connectionList
+        VStack(spacing: 0) {
+            if model.store.connections.isEmpty {
+                emptyState
+            } else {
+                connectionList
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    model.editingConnection = .init()
+                } label: {
+                    Label("Add Connection", systemImage: "plus")
                 }
+                .help("Add a connection")
             }
         }
-        .toolbar(removing: .sidebarToggle)
-    }
-
-    private var header: some View {
-        HStack {
-            Label("Servers", systemImage: "server.rack")
-                .font(.headline)
-            Spacer()
-            Button {
-                model.editingConnection = .init()
-            } label: {
-                Image(systemName: "plus")
-            }
-            .buttonStyle(.glass)
-            .help("Add a connection")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .navigationTitle("Servers")
     }
 
     private var emptyState: some View {
         VStack(spacing: 10) {
             Spacer()
             Image(systemName: "tray")
-                .font(.system(size: 30))
+                .font(.system(size: 28))
                 .foregroundStyle(.secondary)
             Text("No servers yet")
                 .foregroundStyle(.secondary)
+            Button("Add a Server") { model.editingConnection = .init() }
+                .buttonStyle(.link)
             Spacer()
         }
         .frame(maxWidth: .infinity)
     }
 
     private var connectionList: some View {
-        ScrollView {
-            VStack(spacing: 8) {
+        List {
+            Section("Servers") {
                 ForEach(model.store.connections) { connection in
                     ConnectionRow(
                         connection: connection,
-                        isActive: model.activeConnection?.id == connection.id,
-                        state: model.connectionState
+                        state: model.state(for: connection),
+                        shownInPane: paneShowing(connection)
                     )
+                    .contentShape(Rectangle())
                     .onTapGesture { Task { await model.connect(connection) } }
-                    .contextMenu {
-                        Button("Edit…") { model.editingConnection = connection }
-                        if model.activeConnection?.id == connection.id {
-                            Button("Disconnect") { Task { await model.disconnect() } }
-                        }
-                        Divider()
-                        Button("Delete", role: .destructive) {
-                            model.store.delete(connection)
-                        }
-                    }
+                    .contextMenu { menu(for: connection) }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+        }
+        .listStyle(.sidebar)
+    }
+
+    /// Which pane, if any, is currently displaying this connection.
+    private func paneShowing(_ connection: Connection) -> String? {
+        for pane in model.panes where pane.source == .session(connection.id) {
+            return pane.label
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func menu(for connection: Connection) -> some View {
+        let session = model.session(connection.id)
+
+        if session?.state.isConnected == true {
+            Button("Show in Left Pane") {
+                Task { await model.select(.session(connection.id), in: model.leftPane) }
+            }
+            Button("Show in Right Pane") {
+                Task { await model.select(.session(connection.id), in: model.rightPane) }
+            }
+            Divider()
+            Button("Disconnect") {
+                if let session { Task { await model.disconnect(session) } }
+            }
+        } else {
+            Button("Connect") { Task { await model.connect(connection) } }
+        }
+
+        Divider()
+        Button("Edit…") { model.editingConnection = connection }
+        Button("Delete", role: .destructive) {
+            if let session { Task { await model.disconnect(session) } }
+            model.store.delete(connection)
         }
     }
 }
 
 struct ConnectionRow: View {
     let connection: Connection
-    let isActive: Bool
-    let state: AppModel.ConnectionState
+    let state: Session.State?
+    /// "Left"/"Right" when a pane is showing this server.
+    let shownInPane: String?
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: connection.proto.symbol)
-                .font(.system(size: 18))
-                .foregroundStyle(.tint)
-                .frame(width: 26)
+                .font(.system(size: 15))
+                .foregroundStyle(state?.isConnected == true ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .frame(width: 20)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(connection.name.isEmpty ? connection.host : connection.name)
-                    .font(.body.weight(.medium))
                     .lineLimit(1)
-                Text(connection.subtitle)
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
-            statusDot
+            status
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .glassPanel(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isActive ? Color.accentColor : .clear, lineWidth: 2)
-        }
+        .padding(.vertical, 3)
+    }
+
+    private var subtitle: String {
+        if let shownInPane { return "\(shownInPane) pane · \(connection.subtitle)" }
+        return connection.subtitle
     }
 
     @ViewBuilder
-    private var statusDot: some View {
-        if isActive {
-            switch state {
-            case .connecting:
-                ProgressView().controlSize(.small)
-            case .connected:
-                Circle().fill(.green).frame(width: 9, height: 9)
-            case .failed:
-                Circle().fill(.orange).frame(width: 9, height: 9)
-            case .disconnected:
-                EmptyView()
-            }
+    private var status: some View {
+        switch state {
+        case .connecting:
+            ProgressView().controlSize(.small)
+        case .connected:
+            Circle().fill(.green).frame(width: 8, height: 8)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        case nil:
+            EmptyView()
         }
     }
 }

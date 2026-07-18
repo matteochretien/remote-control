@@ -5,12 +5,25 @@ import Observation
 @MainActor
 @Observable
 final class TransferQueue {
-    enum Direction { case download, upload }
+    enum Direction {
+        case download, upload, copy
+
+        var symbol: String {
+            switch self {
+            case .download: return "arrow.down"
+            case .upload: return "arrow.up"
+            case .copy: return "arrow.left.arrow.right"
+            }
+        }
+    }
+
     enum State: Equatable { case running, completed, failed(String) }
 
     struct Item: Identifiable {
         let id = UUID()
         let name: String
+        /// e.g. "This Mac → hetzner", shown under the file name.
+        let route: String
         let direction: Direction
         var progress: Double = 0
         var state: State = .running
@@ -19,9 +32,10 @@ final class TransferQueue {
     var items: [Item] = []
 
     var hasActivity: Bool { items.contains { $0.state == .running } }
+    var activeCount: Int { items.filter { $0.state == .running }.count }
 
-    func begin(name: String, direction: Direction) -> UUID {
-        let item = Item(name: name, direction: direction)
+    func begin(name: String, route: String, direction: Direction) -> UUID {
+        let item = Item(name: name, route: route, direction: direction)
         items.insert(item, at: 0)
         return item.id
     }

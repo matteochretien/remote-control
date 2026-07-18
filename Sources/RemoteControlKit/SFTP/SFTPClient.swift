@@ -19,8 +19,14 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.remotecontrol.sftp")
 
     private var socket: Int32 = -1
-    private var session: OpaquePointer?
-    private var sftp: OpaquePointer?
+    var session: OpaquePointer?
+    var sftp: OpaquePointer?
+
+    /// Sudo password for this session. Memory only — never persisted to disk or
+    /// the Keychain, and dropped when the connection closes.
+    var sudoPassword: String?
+    /// Set once `sudo` has been shown to work (passwordless or with the password).
+    var sudoVerified = false
 
     /// Ensure libssh2_init runs exactly once per process.
     private static let initOnce: Int32 = libssh2_init(0)
@@ -32,7 +38,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
 
     // MARK: - Async bridge
 
-    private func run<T>(_ work: @escaping () throws -> T) async throws -> T {
+    func run<T>(_ work: @escaping () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do { continuation.resume(returning: try work()) }
@@ -162,6 +168,9 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         }
         session = nil
         if socket >= 0 { close(socket); socket = -1 }
+        // Don't outlive the connection with a cached credential.
+        sudoPassword = nil
+        sudoVerified = false
     }
 
     // MARK: - Operations (queue)
@@ -172,7 +181,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         guard let handle = libssh2_sftp_open_ex(
             sftp, dirPath, UInt32(dirPath.utf8.count), 0, 0, LIBSSH2_SFTP_OPENDIR
         ) else {
-            throw TransferError.operationFailed("Could not open directory \(dirPath): \(lastError())")
+            throw sftpFailure("Could not open directory \(dirPath)")
         }
         defer { libssh2_sftp_close_handle(handle) }
 
@@ -191,13 +200,20 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
             let isDir = (perms & UInt(LIBSSH2_SFTP_S_IFMT)) == UInt(LIBSSH2_SFTP_S_IFDIR)
             let isLink = (perms & UInt(LIBSSH2_SFTP_S_IFMT)) == UInt(LIBSSH2_SFTP_S_IFLNK)
             let hasMtime = (attrs.flags & UInt(LIBSSH2_SFTP_ATTR_ACMODTIME)) != 0
+            let hasPerms = (attrs.flags & UInt(LIBSSH2_SFTP_ATTR_PERMISSIONS)) != 0
+            let hasIDs = (attrs.flags & UInt(LIBSSH2_SFTP_ATTR_UIDGID)) != 0
             entries.append(FileEntry(
                 path: RemotePath.join(dirPath, name),
                 name: name,
                 isDirectory: isDir,
                 isSymlink: isLink,
                 size: attrs.filesize,
-                modified: hasMtime ? Date(timeIntervalSince1970: TimeInterval(attrs.mtime)) : nil
+                modified: hasMtime ? Date(timeIntervalSince1970: TimeInterval(attrs.mtime)) : nil,
+                // SFTP reports numeric ids only; there's no name lookup in the
+                // protocol, so the properties sheet shows uid/gid.
+                permissions: hasPerms ? UInt16(attrs.permissions & 0o7777) : nil,
+                owner: hasIDs ? String(attrs.uid) : nil,
+                group: hasIDs ? String(attrs.gid) : nil
             ))
         }
         return entries
@@ -217,7 +233,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
     private func mkdirSync(_ path: String) throws {
         guard let sftp else { throw TransferError.notConnected }
         let rc = libssh2_sftp_mkdir_ex(sftp, path, UInt32(path.utf8.count), 0o755)
-        guard rc == 0 else { throw TransferError.operationFailed("mkdir failed: \(lastError())") }
+        guard rc == 0 else { throw sftpFailure("Could not create folder \(path)") }
     }
 
     private func renameSync(_ from: String, _ to: String) throws {
@@ -226,7 +242,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         let rc = libssh2_sftp_rename_ex(
             sftp, from, UInt32(from.utf8.count), to, UInt32(to.utf8.count), flags
         )
-        guard rc == 0 else { throw TransferError.operationFailed("rename failed: \(lastError())") }
+        guard rc == 0 else { throw sftpFailure("Could not rename \(from)") }
     }
 
     private func removeSync(_ entry: FileEntry) throws {
@@ -235,7 +251,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         let rc = entry.isDirectory
             ? libssh2_sftp_rmdir_ex(sftp, path, UInt32(path.utf8.count))
             : libssh2_sftp_unlink_ex(sftp, path, UInt32(path.utf8.count))
-        guard rc == 0 else { throw TransferError.operationFailed("delete failed: \(lastError())") }
+        guard rc == 0 else { throw sftpFailure("Could not delete \(path)") }
     }
 
     private func downloadSync(remote: String, to local: URL, progress: ProgressHandler?) throws {
@@ -243,7 +259,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         guard let handle = libssh2_sftp_open_ex(
             sftp, remote, UInt32(remote.utf8.count), UInt(LIBSSH2_FXF_READ), 0, LIBSSH2_SFTP_OPENFILE
         ) else {
-            throw TransferError.operationFailed("Could not open \(remote): \(lastError())")
+            throw sftpFailure("Could not open \(remote)")
         }
         defer { libssh2_sftp_close_handle(handle) }
 
@@ -284,7 +300,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         guard let handle = libssh2_sftp_open_ex(
             sftp, remote, UInt32(remote.utf8.count), flags, 0o644, LIBSSH2_SFTP_OPENFILE
         ) else {
-            throw TransferError.operationFailed("Could not create \(remote): \(lastError())")
+            throw sftpFailure("Could not create \(remote)")
         }
         defer { libssh2_sftp_close_handle(handle) }
 
@@ -337,7 +353,17 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         return ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
     }
 
-    private func lastError() -> String {
+    /// Classify a failed SFTP call. `LIBSSH2_FX_PERMISSION_DENIED` is turned into a
+    /// distinct error so the UI can offer to retry the operation with `sudo`.
+    func sftpFailure(_ context: String) -> TransferError {
+        let permissionDenied: UInt = 3  // LIBSSH2_FX_PERMISSION_DENIED
+        if let sftp, libssh2_sftp_last_error(sftp) == permissionDenied {
+            return .permissionDenied(context)
+        }
+        return .operationFailed("\(context): \(lastError())")
+    }
+
+    func lastError() -> String {
         guard let session else { return "no session" }
         var msgPtr: UnsafeMutablePointer<CChar>? = nil
         let code = libssh2_session_last_error(session, &msgPtr, nil, 0)
