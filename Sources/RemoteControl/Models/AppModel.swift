@@ -58,14 +58,20 @@ final class AppModel {
     /// Connect a saved server, leaving any other sessions untouched, and show it
     /// in whichever pane makes sense.
     func connect(_ connection: Connection) async {
-        // Already up? Just reveal it.
-        if let existing = session(connection.id), existing.state.isConnected {
-            await reveal(existing)
-            return
+        if let existing = session(connection.id) {
+            // Reuse a live session only if its settings still match. A session's
+            // client is built from the connection as it was, so after an edit
+            // (a changed share, port, or credential) the old client is stale.
+            if existing.state.isConnected && existing.connection == connection {
+                await reveal(existing)
+                return
+            }
+            // Otherwise tear it down properly — dropping it on the floor would
+            // leak its open socket, and repeated retries would pile those up.
+            await disconnect(existing)
         }
 
         let session = Session(connection: connection)
-        sessions.removeAll { $0.id == connection.id }
         sessions.append(session)
 
         let secret = store.secret(for: connection)

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import SMBClient
 
 /// SMB2/3 client backed by the pure-Swift SMBClient package.
@@ -39,7 +40,7 @@ public actor SMBTransferClient: TransferClient {
                 password: password
             )
         } catch {
-            throw TransferError.authenticationFailed(error.localizedDescription)
+            throw Self.loginFailure(error, host: connection.host, port: connection.port)
         }
         self.client = client
 
@@ -213,5 +214,19 @@ public actor SMBTransferClient: TransferClient {
     private func requireClient() throws -> SMBClient {
         guard let client else { throw TransferError.notConnected }
         return client
+    }
+
+    /// `login` both opens the socket and authenticates, so its failures are a
+    /// mix of transport and credential problems. Reporting a dropped connection
+    /// as "Authentication failed" sends you hunting for a password problem that
+    /// isn't there, so split the two apart.
+    private static func loginFailure(_ error: Error, host: String, port: Int) -> TransferError {
+        if let networkError = error as? NWError {
+            return .connectionFailed(
+                "\(host):\(port) — \(networkError.localizedDescription). "
+                + "Check the server is awake and sharing over SMB, then try again."
+            )
+        }
+        return .authenticationFailed(error.localizedDescription)
     }
 }

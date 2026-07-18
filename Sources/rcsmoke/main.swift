@@ -25,7 +25,11 @@ func usageAndExit() -> Never {
       rc-smoke smb  <host> <port> <user> password:<pw> <share> [remotePath]
       rc-smoke smb  <host> <port> <user> password:<pw> -       (lists all shares)
 
+    Use "password:-" to read the password from $RC_PASSWORD instead of argv,
+    keeping it out of shell history and the process list.
+
     Environment:
+      RC_PASSWORD=<pw>       password when the auth spec is "password:-"
       RC_SUDO=1              list via sudo on an SSH exec channel (SFTP only)
       RC_SUDO_PASSWORD=<pw>  password for sudo, when it isn't passwordless
     """
@@ -51,6 +55,15 @@ func parse() -> (Connection, String?, String?) {
         authKind = .agent
     } else if authSpec == "anonymous" {
         authKind = .anonymous
+    } else if authSpec == "password:-" {
+        // Read from $RC_PASSWORD so the password stays out of shell history
+        // and out of the process list, where argv is world-readable.
+        authKind = .password
+        guard let fromEnv = ProcessInfo.processInfo.environment["RC_PASSWORD"], !fromEnv.isEmpty else {
+            FileHandle.standardError.write(Data("password:- needs RC_PASSWORD to be set\n".utf8))
+            exit(2)
+        }
+        secret = fromEnv
     } else if authSpec.hasPrefix("password:") {
         authKind = .password
         secret = String(authSpec.dropFirst("password:".count))
