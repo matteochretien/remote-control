@@ -230,6 +230,39 @@ public actor SMBTransferClient: TransferClient {
         guard let client else { throw TransferError.notConnected }
         return client
     }
+}
+
+// MARK: - Range reads
+
+/// Byte-range reads, so media on an SMB share streams to the player instead of
+/// being downloaded in full first. Declared here rather than in a separate file
+/// because it needs the private share-resolution helpers above.
+extension SMBTransferClient: RandomAccessReadable {
+    public func fileSize(_ path: String) async throws -> UInt64 {
+        let client = try requireClient()
+        let location = try requireFile(path)
+        try await attach(location.share, on: client)
+        return try await client.fileReader(path: location.relative).fileSize
+    }
+
+    public func readRange(_ path: String, offset: UInt64, length: Int) async throws -> Data {
+        let client = try requireClient()
+        let location = try requireFile(path)
+        try await attach(location.share, on: client)
+        let reader = client.fileReader(path: location.relative)
+
+        // The server caps a single read at maxReadSize, so loop until the
+        // requested span is filled or the file ends.
+        var output = Data()
+        output.reserveCapacity(length)
+        while output.count < length {
+            let want = UInt32(min(length - output.count, Int(UInt32.max)))
+            let chunk = try await reader.read(offset: offset + UInt64(output.count), length: want)
+            if chunk.isEmpty { break }
+            output.append(chunk)
+        }
+        return output
+    }
 
     /// `login` both opens the socket and authenticates, so its failures are a
     /// mix of transport and credential problems. Reporting a dropped connection

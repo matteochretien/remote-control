@@ -8,15 +8,48 @@ public enum MediaKind {
     /// (documents, archives, code) is small enough or must be complete to be
     /// useful, so it's downloaded.
     public static func isStreamable(_ name: String) -> Bool {
-        guard let type = type(of: name) else { return false }
-        return type.conforms(to: .audiovisualContent)
+        if let type = type(of: name),
+           type.conforms(to: .audiovisualContent)
             || type.conforms(to: .movie)
-            || type.conforms(to: .audio)
+            || type.conforms(to: .audio) {
+            return true
+        }
+        // Some containers only resolve to a UTType when a player that declares
+        // them is installed (.mkv maps to io.iina.mkv, for instance), so don't
+        // let the presence of a third-party app decide whether we stream.
+        return knownTypes[fileExtension(of: name)] != nil
     }
 
     /// MIME type for the HTTP response, so the player picks the right demuxer.
     public static func contentType(for name: String) -> String {
-        type(of: name)?.preferredMIMEType ?? "application/octet-stream"
+        let ext = fileExtension(of: name)
+        // Prefer our own table: several container types have a registered
+        // UTType with no preferredMIMEType at all (.mkv, .ts, .m2ts).
+        if let known = knownTypes[ext] { return known }
+        return type(of: name)?.preferredMIMEType ?? "application/octet-stream"
+    }
+
+    /// Containers macOS either doesn't type, or types without a MIME mapping.
+    private static let knownTypes: [String: String] = [
+        "mkv": "video/x-matroska",
+        "webm": "video/webm",
+        "avi": "video/x-msvideo",
+        "flv": "video/x-flv",
+        "wmv": "video/x-ms-wmv",
+        "ts": "video/mp2t",
+        "m2ts": "video/mp2t",
+        "mts": "video/mp2t",
+        "ogv": "video/ogg",
+        "opus": "audio/opus",
+        "flac": "audio/flac",
+        "ogg": "audio/ogg",
+        "wma": "audio/x-ms-wma",
+        "aiff": "audio/aiff",
+        "ape": "audio/x-ape",
+    ]
+
+    private static func fileExtension(of name: String) -> String {
+        (name as NSString).pathExtension.lowercased()
     }
 
     private static func type(of name: String) -> UTType? {

@@ -177,6 +177,19 @@ struct MediaStreamServerTests {
     #expect(MediaKind.contentType(for: "mystery.zzz") == "application/octet-stream")
 }
 
+@Test func handlesContainersMacOSDoesNotMap() {
+    // These either have no UTType without a third-party player installed, or a
+    // UTType with no preferredMIMEType. Both must still stream, with a usable
+    // content type, or the player falls back to downloading.
+    for name in ["show.mkv", "clip.ts", "cam.m2ts", "song.flac", "video.webm", "old.avi"] {
+        #expect(MediaKind.isStreamable(name), "\(name) should stream")
+        #expect(MediaKind.contentType(for: name) != "application/octet-stream",
+                "\(name) should have a real content type")
+    }
+    #expect(MediaKind.contentType(for: "show.mkv") == "video/x-matroska")
+    #expect(MediaKind.contentType(for: "clip.ts") == "video/mp2t")
+}
+
 // MARK: - Secret handling
 
 @Test func secureBytesExposesThenWipes() {

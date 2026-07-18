@@ -258,4 +258,50 @@ public final class FTPClient: TransferClient, @unchecked Sendable {
         }
         return entries
     }
+
+    // MARK: - Range reads
+
+    /// FTP supports resuming at an offset (REST), which libcurl exposes as
+    /// CURLOPT_RANGE — enough to stream media instead of downloading it whole.
+    /// Kept in this file because it needs the private callback contexts above.
+    fileprivate func sizeSync(_ path: String) throws -> UInt64 {
+        let h = try makeHandle()
+        defer { curl_easy_cleanup(h) }
+        rc_setopt_str(h, CURLOPT_URL, fileURL(path))
+        // Headers only: ask for the size without transferring the body.
+        rc_setopt_long(h, CURLOPT_NOBODY, 1)
+        try perform(h)
+
+        var length: curl_off_t = 0
+        guard rc_getinfo_off(h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) == CURLE_OK,
+              length >= 0 else {
+            throw TransferError.operationFailed("Could not determine the size of \(path)")
+        }
+        return UInt64(length)
+    }
+
+    fileprivate func readRangeSync(_ path: String, offset: UInt64, length: Int) throws -> Data {
+        guard length > 0 else { return Data() }
+        let h = try makeHandle()
+        defer { curl_easy_cleanup(h) }
+        rc_setopt_str(h, CURLOPT_URL, fileURL(path))
+        // Inclusive byte range, exactly as HTTP/FTP expect it.
+        rc_setopt_str(h, CURLOPT_RANGE, "\(offset)-\(offset + UInt64(length) - 1)")
+
+        let sink = DataSink()
+        rc_setopt_writefn(h, writeToData)
+        rc_setopt_ptr(h, CURLOPT_WRITEDATA, Unmanaged.passUnretained(sink).toOpaque())
+        try perform(h)
+        return sink.data
+    }
+}
+
+extension FTPClient: RandomAccessReadable {
+    public func fileSize(_ path: String) async throws -> UInt64 {
+        try await run { try self.sizeSync(path) }
+    }
+
+    public func readRange(_ path: String, offset: UInt64, length: Int) async throws -> Data {
+        try await run { try self.readRangeSync(path, offset: offset, length: length) }
+    }
 }

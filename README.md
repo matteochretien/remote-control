@@ -68,12 +68,12 @@ button).
 
 ### Opening files
 
-**Audio and video stream.** Rather than downloading first, the file is published
-on a loopback HTTP server (127.0.0.1 only, with a random per-file token) and the
-player is handed a URL. Playback starts immediately and seeking fetches only the
-bytes it lands on, so a multi-gigabyte film never has to come down in full. This
-needs byte-range reads, which SFTP supports; FTP and SMB fall back to
-downloading.
+**Audio and video stream** on **all three protocols** — SFTP (`libssh2_sftp_seek64`),
+SMB (`FileReader.read(offset:length:)`) and FTP (libcurl `CURLOPT_RANGE`, i.e.
+`REST`). Rather than downloading first, the file is published on a loopback HTTP
+server (127.0.0.1 only, with a random per-file token) and the player is handed a
+URL, so playback starts immediately and seeking fetches only the bytes it lands
+on. A multi-gigabyte film never has to come down in full.
 
 **Everything else downloads, opens, and syncs back.** The copy is watched, and
 saving in the app that opened it uploads the change to the server automatically.
