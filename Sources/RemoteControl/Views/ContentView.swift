@@ -28,6 +28,24 @@ struct ContentView: View {
             PropertiesView(target: target)
         }
         .quickLookPreview($model.quickLookURL)
+        // Delete confirmation. "Delete" is the default button, so Return
+        // confirms without reaching for the mouse; Escape cancels.
+        .alert(
+            model.pendingDeletion?.prompt ?? "Delete?",
+            isPresented: Binding(
+                get: { model.pendingDeletion != nil },
+                set: { if !$0 { model.pendingDeletion = nil } }
+            )
+        ) {
+            Button("Delete", role: .destructive) {
+                Task { await model.confirmPendingDeletion() }
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) { model.pendingDeletion = nil }
+                .keyboardShortcut(.cancelAction)
+        } message: {
+            Text("This can’t be undone.")
+        }
         .alert(
             "RemoteControl",
             isPresented: Binding(

@@ -10,8 +10,7 @@ struct FileBrowserPane: View {
     @State private var renameTarget: FileEntry?
     @State private var renameText = ""
     @State private var sudoPassword = ""
-    @State private var deleteTargets: [FileEntry] = []
-    @State private var showDeleteConfirm = false
+    @FocusState private var listFocused: Bool
 
     private var otherPane: PaneModel { app.other(than: pane) }
 
@@ -68,33 +67,12 @@ struct FileBrowserPane: View {
                 }
             )
         }
-        .alert(deletePrompt, isPresented: $showDeleteConfirm) {
-            // Destructive default action, so Return confirms straight away.
-            Button("Delete", role: .destructive) {
-                let doomed = deleteTargets
-                deleteTargets = []
-                Task { await pane.delete(doomed) }
-            }
-            .keyboardShortcut(.defaultAction)
-            Button("Cancel", role: .cancel) { deleteTargets = [] }
-        } message: {
-            Text("This can’t be undone.")
-        }
     }
 
-    // MARK: - Delete confirmation
-
-    private var deletePrompt: String {
-        if deleteTargets.count == 1 {
-            return "Delete “\(deleteTargets[0].name)”?"
-        }
-        return "Delete \(deleteTargets.count) items?"
-    }
-
+    /// Raise the shared confirmation dialog, which lives on the model so the
+    /// menu command and the context menu reach the same one.
     private func confirmDelete(_ targets: [FileEntry]) {
-        guard !targets.isEmpty else { return }
-        deleteTargets = targets
-        showDeleteConfirm = true
+        app.requestDelete(targets, in: pane)
     }
 
     // MARK: - Header
@@ -226,6 +204,12 @@ struct FileBrowserPane: View {
         .alternatingRowBackgrounds()
         .scrollContentBackground(.hidden)
         .surface()
+        // Menu commands act on whichever pane you last worked in.
+        .focused($listFocused)
+        .onChange(of: listFocused) { _, focused in
+            if focused { app.markActive(pane) }
+        }
+        .onChange(of: pane.selection) { _, _ in app.markActive(pane) }
         // Let AppKit's table own the interaction. This gives full-row hit
         // testing (no dead zones past the file name), double-click as the
         // primary action, and right-click selecting the row it was invoked on —
@@ -293,11 +277,7 @@ struct FileBrowserPane: View {
 
     /// Double-click / Return: folders navigate, files open in their default app.
     private func activate(_ entry: FileEntry) async {
-        if entry.isDirectory {
-            await pane.open(entry)
-        } else {
-            await app.openInDefaultApp(entry, from: pane)
-        }
+        await app.activate(entry, in: pane)
     }
 
     /// Menu for a right-click. `ids` is empty when the click landed on empty

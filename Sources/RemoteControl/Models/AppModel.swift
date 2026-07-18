@@ -17,6 +17,42 @@ final class AppModel {
     let leftPane: PaneModel
     let rightPane: PaneModel
 
+    /// The pane the menu commands act on — whichever was last focused.
+    var activePane: PaneModel { activePaneIsLeft ? leftPane : rightPane }
+    private var activePaneIsLeft = true
+
+    func markActive(_ pane: PaneModel) {
+        activePaneIsLeft = pane === leftPane
+    }
+
+    /// A delete awaiting confirmation. Held here rather than in the pane view so
+    /// the menu command, the key shortcut and the context menu all raise the
+    /// same dialog.
+    struct PendingDeletion: Identifiable {
+        let entries: [FileEntry]
+        let pane: PaneModel
+        var id: String { entries.map(\.id).joined(separator: "|") }
+
+        var prompt: String {
+            entries.count == 1 ? "Delete “\(entries[0].name)”?" : "Delete \(entries.count) items?"
+        }
+    }
+
+    var pendingDeletion: PendingDeletion?
+
+    /// Ask before deleting. Confirming runs through the pane, so a refusal still
+    /// offers elevation.
+    func requestDelete(_ entries: [FileEntry], in pane: PaneModel) {
+        guard !entries.isEmpty else { return }
+        pendingDeletion = PendingDeletion(entries: entries, pane: pane)
+    }
+
+    func confirmPendingDeletion() async {
+        guard let pending = pendingDeletion else { return }
+        pendingDeletion = nil
+        await pending.pane.delete(pending.entries)
+    }
+
     // Sheet / overlay state
     var editingConnection: Connection?
     var inspecting: InspectionTarget?
@@ -233,6 +269,15 @@ final class AppModel {
     }
 
     // MARK: - Opening files
+
+    /// Folders navigate; files open in their default app.
+    func activate(_ entry: FileEntry, in pane: PaneModel) async {
+        if entry.isDirectory {
+            await pane.open(entry)
+        } else {
+            await openInDefaultApp(entry, from: pane)
+        }
+    }
 
     func openInDefaultApp(_ entry: FileEntry, from pane: PaneModel) async {
         guard !entry.isDirectory else {
