@@ -1,0 +1,15 @@
+{
+  "originHash" : "4303e8ba4feb704183f0a1e5336ab0ebb35219a3b0afd1a98c6de2db7f8f4eea",
+  "pins" : [
+    {
+      "identity" : "smbclient",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/kishikawakatsumi/SMBClient.git",
+      "state" : {
+        "revision" : "e636c2b2458930770932a36d311ec9d478575b90",
+        "version" : "0.3.1"
+      }
+    }
+  ],
+  "version" : 3
+}

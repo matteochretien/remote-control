@@ -1,0 +1,375 @@
+import Foundation
+import Darwin
+import Cssh2
+
+/// SFTP client backed by libssh2.
+///
+/// Authentication supports, in order of the connection's configured method:
+///   • ssh-agent  — connects to `$SSH_AUTH_SOCK` (e.g. the Bitwarden agent) and
+///                  tries each identity it offers.
+///   • key file   — a private key on disk, with optional passphrase.
+///   • password.
+///
+/// libssh2 sessions are not thread-safe, so every call is funnelled through a
+/// private serial queue and bridged to async. The convenience libssh2 entry
+/// points are C macros (invisible to Swift), so the `_ex` functions are used.
+public final class SFTPClient: TransferClient, @unchecked Sendable {
+    private let connection: Connection
+    private let secret: String?
+    private let queue = DispatchQueue(label: "com.remotecontrol.sftp")
+
+    private var socket: Int32 = -1
+    private var session: OpaquePointer?
+    private var sftp: OpaquePointer?
+
+    /// Ensure libssh2_init runs exactly once per process.
+    private static let initOnce: Int32 = libssh2_init(0)
+
+    public init(connection: Connection, secret: String?) {
+        self.connection = connection
+        self.secret = secret
+    }
+
+    // MARK: - Async bridge
+
+    private func run<T>(_ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do { continuation.resume(returning: try work()) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    // MARK: - TransferClient
+
+    public func connect() async throws { try await run { try self.connectSync() } }
+    public func disconnect() async { try? await run { self.disconnectSync() } }
+    public func home() async throws -> String { try await run { try self.realpath(".") } }
+    public func list(_ path: String) async throws -> [FileEntry] { try await run { try self.listSync(path) } }
+    public func makeDirectory(_ path: String) async throws { try await run { try self.mkdirSync(path) } }
+    public func rename(_ from: String, to newPath: String) async throws { try await run { try self.renameSync(from, newPath) } }
+    public func remove(_ entry: FileEntry) async throws { try await run { try self.removeSync(entry) } }
+
+    public func download(remote: String, to local: URL, progress: ProgressHandler?) async throws {
+        try await run { try self.downloadSync(remote: remote, to: local, progress: progress) }
+    }
+    public func upload(local: URL, to remote: String, progress: ProgressHandler?) async throws {
+        try await run { try self.uploadSync(local: local, to: remote, progress: progress) }
+    }
+
+    // MARK: - Connection lifecycle (queue)
+
+    private func connectSync() throws {
+        _ = SFTPClient.initOnce
+
+        socket = try Self.openSocket(host: connection.host, port: connection.port)
+
+        guard let session = libssh2_session_init_ex(nil, nil, nil, nil) else {
+            throw TransferError.connectionFailed("Could not create SSH session")
+        }
+        self.session = session
+        libssh2_session_set_blocking(session, 1)
+
+        let hs = libssh2_session_handshake(session, socket)
+        guard hs == 0 else { throw TransferError.connectionFailed("SSH handshake failed (\(hs))") }
+
+        try authenticate(session: session)
+
+        guard let sftp = libssh2_sftp_init(session) else {
+            throw TransferError.operationFailed("Could not start SFTP subsystem: \(lastError())")
+        }
+        self.sftp = sftp
+    }
+
+    private func authenticate(session: OpaquePointer) throws {
+        let user = connection.username
+        switch connection.authKind {
+        case .agent:
+            try authenticateWithAgent(session: session, username: user)
+        case .keyFile:
+            guard let keyPath = connection.privateKeyPath, !keyPath.isEmpty else {
+                throw TransferError.authenticationFailed("No private key file configured")
+            }
+            let rc = libssh2_userauth_publickey_fromfile_ex(
+                session, user, UInt32(user.utf8.count), nil, keyPath, secret
+            )
+            guard rc == 0 else {
+                throw TransferError.authenticationFailed("Key auth failed: \(lastError())")
+            }
+        case .password:
+            let password = secret ?? ""
+            let rc = libssh2_userauth_password_ex(
+                session, user, UInt32(user.utf8.count),
+                password, UInt32(password.utf8.count), nil
+            )
+            guard rc == 0 else {
+                throw TransferError.authenticationFailed("Password auth failed: \(lastError())")
+            }
+        case .anonymous:
+            throw TransferError.unsupported("Anonymous auth is not available for SFTP")
+        }
+    }
+
+    /// Authenticate using the ssh-agent referenced by $SSH_AUTH_SOCK.
+    private func authenticateWithAgent(session: OpaquePointer, username: String) throws {
+        // GUI launch contexts (Finder/Xcode) may not inherit SSH_AUTH_SOCK, so
+        // resolve a usable agent socket and set it before libssh2 reads it.
+        let socketPath = Self.resolveAgentSocket()
+
+        guard let agent = libssh2_agent_init(session) else {
+            throw TransferError.authenticationFailed("Could not initialise ssh-agent support")
+        }
+        defer { libssh2_agent_free(agent) }
+
+        guard libssh2_agent_connect(agent) == 0 else {
+            let where_ = socketPath ?? "not found"
+            throw TransferError.authenticationFailed(
+                "Could not connect to ssh-agent (SSH_AUTH_SOCK=\(where_)). Unlock Bitwarden and enable its SSH agent, then try again.")
+        }
+        defer { libssh2_agent_disconnect(agent) }
+
+        guard libssh2_agent_list_identities(agent) == 0 else {
+            throw TransferError.authenticationFailed("Could not list ssh-agent identities")
+        }
+
+        var prev: UnsafeMutablePointer<libssh2_agent_publickey>? = nil
+        var triedAny = false
+        while true {
+            var identity: UnsafeMutablePointer<libssh2_agent_publickey>? = nil
+            let rc = libssh2_agent_get_identity(agent, &identity, prev)
+            if rc == 1 { break }                 // reached the end of the list
+            if rc < 0 { break }
+            guard let identity else { break }
+            triedAny = true
+            if libssh2_agent_userauth(agent, username, identity) == 0 {
+                return                            // authenticated
+            }
+            prev = identity
+        }
+        throw TransferError.authenticationFailed(
+            triedAny
+                ? "ssh-agent offered keys but none were accepted by the server."
+                : "ssh-agent has no identities. Unlock Bitwarden and enable its SSH agent.")
+    }
+
+    private func disconnectSync() {
+        if let sftp { libssh2_sftp_shutdown(sftp) }
+        sftp = nil
+        if let session {
+            libssh2_session_disconnect_ex(session, SSH_DISCONNECT_BY_APPLICATION, "bye", "")
+            libssh2_session_free(session)
+        }
+        session = nil
+        if socket >= 0 { close(socket); socket = -1 }
+    }
+
+    // MARK: - Operations (queue)
+
+    private func listSync(_ path: String) throws -> [FileEntry] {
+        guard let sftp else { throw TransferError.notConnected }
+        let dirPath = path.isEmpty ? "." : path
+        guard let handle = libssh2_sftp_open_ex(
+            sftp, dirPath, UInt32(dirPath.utf8.count), 0, 0, LIBSSH2_SFTP_OPENDIR
+        ) else {
+            throw TransferError.operationFailed("Could not open directory \(dirPath): \(lastError())")
+        }
+        defer { libssh2_sftp_close_handle(handle) }
+
+        var entries: [FileEntry] = []
+        let bufferSize = 512
+        var nameBuffer = [CChar](repeating: 0, count: bufferSize)
+        var attrs = LIBSSH2_SFTP_ATTRIBUTES()
+
+        while true {
+            let rc = libssh2_sftp_readdir_ex(handle, &nameBuffer, bufferSize, nil, 0, &attrs)
+            if rc <= 0 { break }
+            let name = String(cString: nameBuffer)
+            if name == "." || name == ".." { continue }
+
+            let perms = attrs.permissions
+            let isDir = (perms & UInt(LIBSSH2_SFTP_S_IFMT)) == UInt(LIBSSH2_SFTP_S_IFDIR)
+            let isLink = (perms & UInt(LIBSSH2_SFTP_S_IFMT)) == UInt(LIBSSH2_SFTP_S_IFLNK)
+            let hasMtime = (attrs.flags & UInt(LIBSSH2_SFTP_ATTR_ACMODTIME)) != 0
+            entries.append(FileEntry(
+                path: RemotePath.join(dirPath, name),
+                name: name,
+                isDirectory: isDir,
+                isSymlink: isLink,
+                size: attrs.filesize,
+                modified: hasMtime ? Date(timeIntervalSince1970: TimeInterval(attrs.mtime)) : nil
+            ))
+        }
+        return entries
+    }
+
+    private func realpath(_ path: String) throws -> String {
+        guard let sftp else { throw TransferError.notConnected }
+        let bufferSize = 2048
+        var buffer = [CChar](repeating: 0, count: bufferSize)
+        let rc = libssh2_sftp_symlink_ex(
+            sftp, path, UInt32(path.utf8.count), &buffer, UInt32(bufferSize), LIBSSH2_SFTP_REALPATH
+        )
+        guard rc > 0 else { return path }
+        return String(cString: buffer)
+    }
+
+    private func mkdirSync(_ path: String) throws {
+        guard let sftp else { throw TransferError.notConnected }
+        let rc = libssh2_sftp_mkdir_ex(sftp, path, UInt32(path.utf8.count), 0o755)
+        guard rc == 0 else { throw TransferError.operationFailed("mkdir failed: \(lastError())") }
+    }
+
+    private func renameSync(_ from: String, _ to: String) throws {
+        guard let sftp else { throw TransferError.notConnected }
+        let flags = Int(LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE)
+        let rc = libssh2_sftp_rename_ex(
+            sftp, from, UInt32(from.utf8.count), to, UInt32(to.utf8.count), flags
+        )
+        guard rc == 0 else { throw TransferError.operationFailed("rename failed: \(lastError())") }
+    }
+
+    private func removeSync(_ entry: FileEntry) throws {
+        guard let sftp else { throw TransferError.notConnected }
+        let path = entry.path
+        let rc = entry.isDirectory
+            ? libssh2_sftp_rmdir_ex(sftp, path, UInt32(path.utf8.count))
+            : libssh2_sftp_unlink_ex(sftp, path, UInt32(path.utf8.count))
+        guard rc == 0 else { throw TransferError.operationFailed("delete failed: \(lastError())") }
+    }
+
+    private func downloadSync(remote: String, to local: URL, progress: ProgressHandler?) throws {
+        guard let sftp else { throw TransferError.notConnected }
+        guard let handle = libssh2_sftp_open_ex(
+            sftp, remote, UInt32(remote.utf8.count), UInt(LIBSSH2_FXF_READ), 0, LIBSSH2_SFTP_OPENFILE
+        ) else {
+            throw TransferError.operationFailed("Could not open \(remote): \(lastError())")
+        }
+        defer { libssh2_sftp_close_handle(handle) }
+
+        var attrs = LIBSSH2_SFTP_ATTRIBUTES()
+        let total: UInt64 = libssh2_sftp_fstat_ex(handle, &attrs, 0) == 0 ? attrs.filesize : 0
+
+        FileManager.default.createFile(atPath: local.path, contents: nil)
+        guard let output = FileHandle(forWritingAtPath: local.path) else {
+            throw TransferError.operationFailed("Could not create local file \(local.path)")
+        }
+        defer { try? output.close() }
+
+        let chunkSize = 32 * 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var received: UInt64 = 0
+        while true {
+            let n = buffer.withUnsafeMutableBytes { ptr in
+                libssh2_sftp_read(handle, ptr.baseAddress!.assumingMemoryBound(to: CChar.self), chunkSize)
+            }
+            if n == 0 { break }
+            if n < 0 { throw TransferError.operationFailed("Read error: \(lastError())") }
+            output.write(Data(bytes: buffer, count: n))
+            received += UInt64(n)
+            if let progress, total > 0 { progress(Double(received) / Double(total)) }
+        }
+        progress?(1.0)
+    }
+
+    private func uploadSync(local: URL, to remote: String, progress: ProgressHandler?) throws {
+        guard let sftp else { throw TransferError.notConnected }
+        guard let input = FileHandle(forReadingAtPath: local.path) else {
+            throw TransferError.operationFailed("Could not read local file \(local.path)")
+        }
+        defer { try? input.close() }
+        let total = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? UInt64) ?? nil
+
+        let flags = UInt(LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC)
+        guard let handle = libssh2_sftp_open_ex(
+            sftp, remote, UInt32(remote.utf8.count), flags, 0o644, LIBSSH2_SFTP_OPENFILE
+        ) else {
+            throw TransferError.operationFailed("Could not create \(remote): \(lastError())")
+        }
+        defer { libssh2_sftp_close_handle(handle) }
+
+        let chunkSize = 32 * 1024
+        var sent: UInt64 = 0
+        while true {
+            let data = input.readData(ofLength: chunkSize)
+            if data.isEmpty { break }
+            try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                var offset = 0
+                let base = raw.baseAddress!.assumingMemoryBound(to: CChar.self)
+                while offset < data.count {
+                    let n = libssh2_sftp_write(handle, base + offset, data.count - offset)
+                    if n < 0 { throw TransferError.operationFailed("Write error: \(lastError())") }
+                    offset += n
+                }
+            }
+            sent += UInt64(data.count)
+            if let progress, let total, total > 0 { progress(Double(sent) / Double(total)) }
+        }
+        progress?(1.0)
+    }
+
+    // MARK: - Helpers
+
+    /// Determine which ssh-agent socket to use and make sure SSH_AUTH_SOCK points
+    /// at it (libssh2's agent API reads that variable). Prefers an already-valid
+    /// SSH_AUTH_SOCK, then falls back to well-known agent socket locations — most
+    /// importantly the Bitwarden agent — so the app works when launched from
+    /// Finder or Xcode, which don't always inherit the login shell's environment.
+    static func resolveAgentSocket() -> String? {
+        let fm = FileManager.default
+
+        if let existing = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"],
+           !existing.isEmpty, fm.fileExists(atPath: existing) {
+            return existing
+        }
+
+        let home = fm.homeDirectoryForCurrentUser.path
+        let candidates = [
+            home + "/.bitwarden-ssh-agent.sock",
+            home + "/Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock",
+            home + "/.1password/agent.sock",
+            home + "/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+        ]
+        for path in candidates where fm.fileExists(atPath: path) {
+            setenv("SSH_AUTH_SOCK", path, 1)
+            return path
+        }
+        return ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
+    }
+
+    private func lastError() -> String {
+        guard let session else { return "no session" }
+        var msgPtr: UnsafeMutablePointer<CChar>? = nil
+        let code = libssh2_session_last_error(session, &msgPtr, nil, 0)
+        if let msgPtr { return "\(String(cString: msgPtr)) (\(code))" }
+        return "error \(code)"
+    }
+
+    /// Open a blocking TCP socket to host:port using getaddrinfo.
+    private static func openSocket(host: String, port: Int) throws -> Int32 {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_protocol = IPPROTO_TCP
+
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, String(port), &hints, &result)
+        guard status == 0, let first = result else {
+            throw TransferError.connectionFailed("Could not resolve \(host)")
+        }
+        defer { freeaddrinfo(result) }
+
+        var node: UnsafeMutablePointer<addrinfo>? = first
+        while let current = node {
+            let fd = Darwin.socket(current.pointee.ai_family, current.pointee.ai_socktype, current.pointee.ai_protocol)
+            if fd >= 0 {
+                if Darwin.connect(fd, current.pointee.ai_addr, current.pointee.ai_addrlen) == 0 {
+                    return fd
+                }
+                close(fd)
+            }
+            node = current.pointee.ai_next
+        }
+        throw TransferError.connectionFailed("Could not connect to \(host):\(port)")
+    }
+}
