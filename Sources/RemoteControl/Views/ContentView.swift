@@ -6,6 +6,14 @@ struct ContentView: View {
     @Bindable var model: AppModel
 
     var body: some View {
+        splitView
+            .task { await model.loadInitial() }
+            .backspaceNavigation(model)
+            .modifier(SheetPresentation(model: model))
+            .modifier(AlertPresentation(model: model))
+    }
+
+    private var splitView: some View {
         NavigationSplitView {
             ConnectionSidebar(model: model)
                 // A narrow floor plus the standard toggle means shrinking the
@@ -20,43 +28,67 @@ struct ContentView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 520, minHeight: 400)
-        .task { await model.loadInitial() }
-        .sheet(item: $model.editingConnection) { draft in
-            ConnectionEditor(model: model, draft: draft)
-        }
-        .sheet(item: $model.inspecting) { target in
-            PropertiesView(target: target)
-        }
-        .quickLookPreview($model.quickLookURL)
-        // Delete confirmation. "Delete" is the default button, so Return
-        // confirms without reaching for the mouse; Escape cancels.
-        .alert(
-            model.pendingDeletion?.prompt ?? "Delete?",
-            isPresented: Binding(
-                get: { model.pendingDeletion != nil },
-                set: { if !$0 { model.pendingDeletion = nil } }
-            )
-        ) {
-            Button("Delete", role: .destructive) {
-                Task { await model.confirmPendingDeletion() }
+    }
+}
+
+/// Sheets and the Quick Look panel.
+///
+/// Split out of `ContentView.body` — with everything inline the type checker
+/// took long enough that SourceKit gave up, which shows up as red squiggles and
+/// dead completion in Xcode even though the build succeeds.
+private struct SheetPresentation: ViewModifier {
+    @Bindable var model: AppModel
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $model.editingConnection) { draft in
+                ConnectionEditor(model: model, draft: draft)
             }
-            .keyboardShortcut(.defaultAction)
-            Button("Cancel", role: .cancel) { model.pendingDeletion = nil }
-                .keyboardShortcut(.cancelAction)
-        } message: {
-            Text("This can’t be undone.")
-        }
-        .alert(
-            "RemoteControl",
-            isPresented: Binding(
-                get: { model.alertMessage != nil },
-                set: { if !$0 { model.alertMessage = nil } }
-            ),
-            presenting: model.alertMessage
-        ) { _ in
-            Button("OK", role: .cancel) { model.alertMessage = nil }
-        } message: { message in
-            Text(message)
-        }
+            .sheet(item: $model.inspecting) { target in
+                PropertiesView(target: target)
+            }
+            .quickLookPreview($model.quickLookURL)
+    }
+}
+
+private struct AlertPresentation: ViewModifier {
+    @Bindable var model: AppModel
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                model.pendingDeletion?.prompt ?? "Delete?",
+                isPresented: Binding(
+                    get: { model.pendingDeletion != nil },
+                    set: { if !$0 { model.pendingDeletion = nil } }
+                ),
+                // `presenting:` hands the value to the action closure.
+                // Dismissing the alert clears model.pendingDeletion
+                // synchronously, so a Task that read it back would find nil and
+                // delete nothing.
+                presenting: model.pendingDeletion
+            ) { pending in
+                // Default button, so Return confirms; Escape cancels.
+                Button("Delete", role: .destructive) {
+                    Task { await model.delete(pending) }
+                }
+                .keyboardShortcut(.defaultAction)
+                Button("Cancel", role: .cancel) { model.pendingDeletion = nil }
+                    .keyboardShortcut(.cancelAction)
+            } message: { _ in
+                Text("This can’t be undone.")
+            }
+            .alert(
+                "RemoteControl",
+                isPresented: Binding(
+                    get: { model.alertMessage != nil },
+                    set: { if !$0 { model.alertMessage = nil } }
+                ),
+                presenting: model.alertMessage
+            ) { _ in
+                Button("OK", role: .cancel) { model.alertMessage = nil }
+            } message: { message in
+                Text(message)
+            }
     }
 }

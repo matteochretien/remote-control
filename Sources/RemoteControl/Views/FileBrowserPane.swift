@@ -236,11 +236,9 @@ struct FileBrowserPane: View {
                 // is Delete so Return confirms immediately.
                 confirmDelete(pane.selectedEntries)
                 return pane.selectedEntries.isEmpty ? .ignored : .handled
-            case .delete:
-                // Plain Backspace goes up a level, like the Finder shortcut
-                // people reach for out of browser habit.
-                Task { await pane.goUp() }
-                return .handled
+            // Bare Backspace is handled by BackspaceNavigation's event monitor,
+            // because the table view underneath this List eats Delete before
+            // SwiftUI's key handlers ever run.
             case .upArrow where press.modifiers.contains(.command):
                 Task { await pane.goUp() }
                 return .handled

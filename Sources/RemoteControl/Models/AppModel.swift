@@ -47,8 +47,9 @@ final class AppModel {
         pendingDeletion = PendingDeletion(entries: entries, pane: pane)
     }
 
-    func confirmPendingDeletion() async {
-        guard let pending = pendingDeletion else { return }
+    /// Carry out a confirmed deletion. Takes the value rather than reading it
+    /// back off the model, because dismissing the alert clears it first.
+    func delete(_ pending: PendingDeletion) async {
         pendingDeletion = nil
         await pending.pane.delete(pending.entries)
     }
