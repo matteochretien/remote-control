@@ -96,7 +96,7 @@ final class RemoteFileOpener {
         // Media on a range-capable protocol streams instead of downloading.
         if MediaKind.isStreamable(entry.name),
            let readable = access.client as? RandomAccessReadable {
-            await stream(entry, via: readable, route: route, sessionID: sessionID)
+            await stream(entry, via: readable, access: access, route: route, sessionID: sessionID)
             return
         }
 
@@ -106,9 +106,18 @@ final class RemoteFileOpener {
     private func stream(
         _ entry: FileEntry,
         via readable: RandomAccessReadable,
+        access: FileAccess,
         route: String,
         sessionID: UUID?
     ) async {
+        // Opening an http:// URL the ordinary way dispatches on the *scheme*, so
+        // it lands in the default browser — the .mp4 on the end never gets a
+        // say. Resolve the app that owns the file type and hand the URL to it.
+        guard let player = Self.playerApplication(for: entry.name) else {
+            await downloadAndOpen(entry, access: access, route: route, sessionID: sessionID)
+            return
+        }
+
         do {
             // Trust the listing's size, but fall back to a stat when it's absent.
             let size = entry.size > 0 ? entry.size : try await readable.fileSize(entry.path)
@@ -120,18 +129,34 @@ final class RemoteFileOpener {
                 contentType: MediaKind.contentType(for: entry.name)
             )
             let token = url.pathComponents.count > 1 ? url.pathComponents[1] : ""
-            let app = try? await NSWorkspace.shared.open(
-                url, configuration: NSWorkspace.OpenConfiguration()
-            )
-            streams.append(Stream(
-                token: token,
-                displayName: entry.name,
-                sessionID: sessionID,
-                owningPID: app?.processIdentifier
-            ))
+
+            do {
+                let app = try await NSWorkspace.shared.open(
+                    [url], withApplicationAt: player,
+                    configuration: NSWorkspace.OpenConfiguration()
+                )
+                streams.append(Stream(
+                    token: token,
+                    displayName: entry.name,
+                    sessionID: sessionID,
+                    owningPID: app.processIdentifier
+                ))
+            } catch {
+                // The player wouldn't take a URL. Withdraw the stream and fall
+                // back to downloading, so the file still opens.
+                await MediaStreamServer.shared.withdraw(token: token)
+                await downloadAndOpen(entry, access: access, route: route, sessionID: sessionID)
+            }
         } catch {
             lastError = "Couldn’t stream \(entry.name): \(PaneModel.message(error))"
         }
+    }
+
+    /// The app registered for this file's type — QuickTime for .mp4, IINA for
+    /// .mkv, whatever the user has chosen. nil when nothing claims the type.
+    private static func playerApplication(for name: String) -> URL? {
+        guard let type = MediaKind.utType(for: name) else { return nil }
+        return NSWorkspace.shared.urlForApplication(toOpen: type)
     }
 
     private func downloadAndOpen(

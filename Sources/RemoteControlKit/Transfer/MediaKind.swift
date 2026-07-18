@@ -52,6 +52,11 @@ public enum MediaKind {
         (name as NSString).pathExtension.lowercased()
     }
 
+    /// The content type of `name`, used to find the app that should play it.
+    public static func utType(for name: String) -> UTType? {
+        type(of: name)
+    }
+
     private static func type(of name: String) -> UTType? {
         let ext = (name as NSString).pathExtension
         guard !ext.isEmpty else { return nil }
