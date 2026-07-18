@@ -8,6 +8,12 @@ public enum MediaKind {
     /// (documents, archives, code) is small enough or must be complete to be
     /// useful, so it's downloaded.
     public static func isStreamable(_ name: String) -> Bool {
+        // ".ts" is registered as an MPEG transport stream, but on a developer's
+        // machine it is almost always TypeScript — and the app registered to
+        // open it is an editor, which would be handed a stream URL it can't
+        // use. Ambiguous enough that the safe answer is "not media".
+        if ambiguousExtensions.contains(fileExtension(of: name)) { return false }
+
         if let type = type(of: name),
            type.conforms(to: .audiovisualContent)
             || type.conforms(to: .movie)
@@ -28,6 +34,9 @@ public enum MediaKind {
         if let known = knownTypes[ext] { return known }
         return type(of: name)?.preferredMIMEType ?? "application/octet-stream"
     }
+
+    /// Extensions that mean something else far more often than they mean media.
+    private static let ambiguousExtensions: Set<String> = ["ts"]
 
     /// Containers macOS either doesn't type, or types without a MIME mapping.
     private static let knownTypes: [String: String] = [

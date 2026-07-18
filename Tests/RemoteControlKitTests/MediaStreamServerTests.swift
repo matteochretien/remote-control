@@ -181,13 +181,22 @@ struct MediaStreamServerTests {
     // These either have no UTType without a third-party player installed, or a
     // UTType with no preferredMIMEType. Both must still stream, with a usable
     // content type, or the player falls back to downloading.
-    for name in ["show.mkv", "clip.ts", "cam.m2ts", "song.flac", "video.webm", "old.avi"] {
+    for name in ["show.mkv", "cam.m2ts", "song.flac", "video.webm", "old.avi"] {
         #expect(MediaKind.isStreamable(name), "\(name) should stream")
         #expect(MediaKind.contentType(for: name) != "application/octet-stream",
                 "\(name) should have a real content type")
     }
     #expect(MediaKind.contentType(for: "show.mkv") == "video/x-matroska")
-    #expect(MediaKind.contentType(for: "clip.ts") == "video/mp2t")
+    #expect(MediaKind.contentType(for: "cam.m2ts") == "video/mp2t")
+}
+
+@Test func doesNotTreatTypeScriptAsVideo() {
+    // macOS types ".ts" as an MPEG transport stream, so it would otherwise be
+    // streamed to whatever opens it — an editor, on a developer's machine.
+    #expect(!MediaKind.isStreamable("component.ts"))
+    // The unambiguous transport-stream extensions still stream.
+    #expect(MediaKind.isStreamable("recording.m2ts"))
+    #expect(MediaKind.isStreamable("recording.mts"))
 }
 
 // MARK: - Secret handling
