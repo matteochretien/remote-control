@@ -10,15 +10,38 @@ import Cssh2
 /// The password lives in memory for the session only and is cleared on disconnect.
 extension SFTPClient: ElevatableClient {
     public func canElevate() async -> Bool {
-        (try? await run { self.sudoVerified || self.sudoPassword != nil }) ?? false
+        (try? await run {
+            self.expireSudoCredentialIfStale()
+            return self.sudoVerified || self.sudoCredential != nil
+        }) ?? false
     }
 
     public func cacheSudoPassword(_ password: String) async {
-        try? await run { self.sudoPassword = password }
+        try? await run {
+            // Replace rather than mutate, wiping whatever was there.
+            self.sudoCredential?.wipe()
+            self.sudoCredential = password.isEmpty ? nil : SecureBytes(password)
+            self.sudoLastUsed = self.sudoCredential == nil ? nil : Date()
+        }
+    }
+
+    public func forgetSudoPassword() async {
+        try? await run { self.wipeSudoCredential() }
     }
 
     public func verifySudo() async throws {
         try await run { try self.primeSudoSync() }
+    }
+
+    /// Does this server let us sudo with no password at all?
+    /// Used to avoid prompting for a password the server will never ask for.
+    public func sudoWorksWithoutPassword() async -> Bool {
+        (try? await run {
+            guard let session = self.session else { return false }
+            let probe = try SSHExec.run(session: session, command: "sudo -n -v 2>/dev/null")
+            if probe.succeeded { self.sudoVerified = true }
+            return probe.succeeded
+        }) ?? false
     }
 
     public func elevatedList(_ path: String) async throws -> [FileEntry] {
@@ -61,7 +84,10 @@ extension SFTPClient: ElevatableClient {
             return
         }
 
-        guard let password = sudoPassword else { throw TransferError.sudoPasswordRequired }
+        expireSudoCredentialIfStale()
+        guard let credential = sudoCredential, !credential.isEmpty else {
+            throw TransferError.sudoPasswordRequired
+        }
 
         var sent = false
         let result = try SSHExec.run(
@@ -70,18 +96,24 @@ extension SFTPClient: ElevatableClient {
             stdin: {
                 if sent { return nil }
                 sent = true
-                return Data((password + "\n").utf8)
+                // Built here and wiped by SSHExec once written, so the plaintext
+                // exists for as short a time as possible.
+                return credential.withBytes { raw -> Data in
+                    var line = Data(raw)
+                    line.append(0x0A)  // newline terminates sudo's read
+                    return line
+                }
             }
         )
         guard result.succeeded else {
-            // Wrong password: drop it so the UI prompts again rather than
+            // Wrong password: wipe it so the UI prompts again rather than
             // silently retrying a credential the server already rejected.
-            sudoPassword = nil
-            sudoVerified = false
+            wipeSudoCredential()
             let detail = result.stderr.isEmpty ? "sudo rejected the password." : result.stderr
             throw TransferError.authenticationFailed(detail)
         }
         sudoVerified = true
+        sudoLastUsed = Date()
     }
 
     /// Run a command under `sudo -n`, priming credentials first if needed.
@@ -91,7 +123,9 @@ extension SFTPClient: ElevatableClient {
         stdin: (() -> Data?)? = nil,
         onStdout: ((Data) -> Void)? = nil
     ) throws -> ExecResult {
+        expireSudoCredentialIfStale()
         if !sudoVerified { try primeSudoSync() }
+        sudoLastUsed = Date()
         guard let session else { throw TransferError.notConnected }
 
         var result = try SSHExec.run(

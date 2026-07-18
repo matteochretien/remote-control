@@ -10,6 +10,8 @@ struct FileBrowserPane: View {
     @State private var renameTarget: FileEntry?
     @State private var renameText = ""
     @State private var sudoPassword = ""
+    @State private var deleteTargets: [FileEntry] = []
+    @State private var showDeleteConfirm = false
 
     private var otherPane: PaneModel { app.other(than: pane) }
 
@@ -40,21 +42,24 @@ struct FileBrowserPane: View {
         )) {
             TextField("New name", text: $renameText)
             Button("Rename") {
-                if let target = renameTarget {
+                if let target = renameTarget, !renameText.isEmpty, renameText != target.name {
                     let text = renameText
                     Task { await pane.rename(target, to: text) }
                 }
                 renameTarget = nil
             }
+            .keyboardShortcut(.defaultAction)
             Button("Cancel", role: .cancel) { renameTarget = nil }
+                .keyboardShortcut(.cancelAction)
         }
         .sheet(isPresented: $pane.isAskingForSudoPassword) {
             SudoPasswordSheet(
                 serverName: pane.title,
+                action: pane.pendingElevation?.describedAction ?? "continue",
                 password: $sudoPassword,
                 onCancel: {
-                    pane.isAskingForSudoPassword = false
                     sudoPassword = ""
+                    pane.cancelSudoPrompt()
                 },
                 onSubmit: {
                     let entered = sudoPassword
@@ -63,6 +68,33 @@ struct FileBrowserPane: View {
                 }
             )
         }
+        .alert(deletePrompt, isPresented: $showDeleteConfirm) {
+            // Destructive default action, so Return confirms straight away.
+            Button("Delete", role: .destructive) {
+                let doomed = deleteTargets
+                deleteTargets = []
+                Task { await pane.delete(doomed) }
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) { deleteTargets = [] }
+        } message: {
+            Text("This can’t be undone.")
+        }
+    }
+
+    // MARK: - Delete confirmation
+
+    private var deletePrompt: String {
+        if deleteTargets.count == 1 {
+            return "Delete “\(deleteTargets[0].name)”?"
+        }
+        return "Delete \(deleteTargets.count) items?"
+    }
+
+    private func confirmDelete(_ targets: [FileEntry]) {
+        guard !targets.isEmpty else { return }
+        deleteTargets = targets
+        showDeleteConfirm = true
     }
 
     // MARK: - Header
@@ -145,26 +177,32 @@ struct FileBrowserPane: View {
 
     // MARK: - Banners
 
+    @ViewBuilder
     private var elevationBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "lock.fill").foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("You don’t have permission to read this folder.")
-                    .font(.caption.weight(.medium))
-                Text("Retry using sudo on \(pane.title)?")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        if let pending = pane.pendingElevation {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("You don’t have permission to \(pending.describedAction).")
+                        .font(.caption.weight(.medium))
+                    Text("Retry using sudo on \(pane.title)?")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button("Dismiss") { pane.cancelSudoPrompt() }
+                    .controlSize(.small)
+                Button("Retry as Admin") {
+                    Task { await pane.requestElevation() }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
             }
-            Spacer(minLength: 4)
-            Button("Retry as Admin") {
-                Task { await pane.requestElevation() }
-            }
-            .controlSize(.small)
-            .buttonStyle(.borderedProminent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.orange.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func errorBar(_ message: String) -> some View {
@@ -200,23 +238,45 @@ struct FileBrowserPane: View {
         }
         .onKeyPress(.space) { quickLookSelection() }
         .onKeyPress(.return) { openSelection() }
-        // Finder's navigation shortcuts.
+        .onKeyPress(.escape) {
+            guard !pane.selection.isEmpty else { return .ignored }
+            pane.selection = []
+            return .handled
+        }
+        // F2 renames, as it does in most file managers.
+        .onKeyPress(.functionF2) { beginRename() }
         .onKeyPress(keys: [.upArrow, .downArrow, .delete], phases: .down) { press in
-            guard press.modifiers.contains(.command) else { return .ignored }
             switch press.key {
-            case .upArrow:
+            case .delete where press.modifiers.contains(.command):
+                // Cmd-Delete deletes, with a confirmation whose default button
+                // is Delete so Return confirms immediately.
+                confirmDelete(pane.selectedEntries)
+                return pane.selectedEntries.isEmpty ? .ignored : .handled
+            case .delete:
+                // Plain Backspace goes up a level, like the Finder shortcut
+                // people reach for out of browser habit.
                 Task { await pane.goUp() }
                 return .handled
-            case .downArrow:
-                return openSelection()
-            case .delete:
-                guard !pane.selectedEntries.isEmpty else { return .ignored }
-                Task { await pane.deleteSelected() }
+            case .upArrow where press.modifiers.contains(.command):
+                Task { await pane.goUp() }
                 return .handled
+            case .downArrow where press.modifiers.contains(.command):
+                return openSelection()
             default:
                 return .ignored
             }
         }
+    }
+
+    /// Start renaming the selected item. Confirmation is Return, cancel Escape —
+    /// both come from the alert's default/cancel button roles.
+    private func beginRename() -> KeyPress.Result {
+        guard let entry = pane.selectedEntries.first, pane.selectedEntries.count == 1 else {
+            return .ignored
+        }
+        renameText = entry.name
+        renameTarget = entry
+        return .handled
     }
 
     private func quickLookSelection() -> KeyPress.Result {
@@ -279,11 +339,7 @@ struct FileBrowserPane: View {
             }
             .disabled(single == nil)
 
-            Button("Delete", role: .destructive) {
-                Task {
-                    for target in targets { await pane.delete(target) }
-                }
-            }
+            Button("Delete", role: .destructive) { confirmDelete(targets) }
 
             Divider()
 
@@ -315,6 +371,12 @@ struct FileBrowserPane: View {
         }
         return "Copy \(noun) to \(otherPane.title)"
     }
+}
+
+extension KeyEquivalent {
+    /// SwiftUI has no constant for the function keys. AppKit reports them in the
+    /// Unicode private-use area — F2 is `NSF2FunctionKey`, U+F705.
+    static let functionF2 = KeyEquivalent(Character(UnicodeScalar(0xF705)!))
 }
 
 // MARK: - Row
@@ -358,6 +420,7 @@ struct FileRow: View {
 
 struct SudoPasswordSheet: View {
     let serverName: String
+    let action: String
     @Binding var password: String
     let onCancel: () -> Void
     let onSubmit: () -> Void
@@ -366,8 +429,11 @@ struct SudoPasswordSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Administrator password", systemImage: "lock.shield")
                 .font(.headline)
-            Text("Enter the sudo password for **\(serverName)**. It's kept in memory for this session only — never written to disk or the Keychain.")
+            Text("**\(serverName)** requires a sudo password to \(action).")
                 .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("It is kept in memory for this session only — never written to disk, the Keychain, or a log — and is discarded after 5 minutes unused, when you leave admin mode, and on disconnect.")
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 

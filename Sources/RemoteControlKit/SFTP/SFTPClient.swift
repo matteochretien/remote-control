@@ -22,11 +22,32 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
     var session: OpaquePointer?
     var sftp: OpaquePointer?
 
-    /// Sudo password for this session. Memory only — never persisted to disk or
-    /// the Keychain, and dropped when the connection closes.
-    var sudoPassword: String?
+    /// Sudo password for this session, in a buffer we can explicitly zero.
+    /// Memory only — never written to disk, the Keychain, or a log — and wiped
+    /// on disconnect, on going idle, and when elevation is dropped.
+    var sudoCredential: SecureBytes?
+    /// When the credential was last used, for the idle timeout below.
+    var sudoLastUsed: Date?
+    /// How long an unused sudo password survives. Mirrors sudo's own default
+    /// timestamp_timeout, so the cache never outlives what the server honours.
+    static let sudoIdleTimeout: TimeInterval = 5 * 60
     /// Set once `sudo` has been shown to work (passwordless or with the password).
     var sudoVerified = false
+
+    /// Drop the cached password if it hasn't been used within the idle window.
+    func expireSudoCredentialIfStale() {
+        guard let last = sudoLastUsed else { return }
+        if Date().timeIntervalSince(last) > Self.sudoIdleTimeout {
+            wipeSudoCredential()
+        }
+    }
+
+    func wipeSudoCredential() {
+        sudoCredential?.wipe()
+        sudoCredential = nil
+        sudoLastUsed = nil
+        sudoVerified = false
+    }
 
     /// Ensure libssh2_init runs exactly once per process.
     private static let initOnce: Int32 = libssh2_init(0)
@@ -169,8 +190,7 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         session = nil
         if socket >= 0 { close(socket); socket = -1 }
         // Don't outlive the connection with a cached credential.
-        sudoPassword = nil
-        sudoVerified = false
+        wipeSudoCredential()
     }
 
     // MARK: - Operations (queue)

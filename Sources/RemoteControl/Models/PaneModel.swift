@@ -12,7 +12,17 @@ import RemoteControlKit
 final class PaneModel: Identifiable {
     /// What a permission failure was trying to do, so we can retry it elevated.
     enum PendingElevation: Equatable {
+        /// Reading a directory was refused.
         case listing(String)
+        /// A mutating operation was refused; the text describes it for the banner.
+        case operation(String)
+
+        var describedAction: String {
+            switch self {
+            case .listing: return "read this folder"
+            case .operation(let what): return what
+            }
+        }
     }
 
     let id = UUID()
@@ -41,6 +51,8 @@ final class PaneModel: Identifiable {
 
     /// Per-source path memory, so switching a pane back restores where you were.
     private var rememberedPaths: [PaneSource: String] = [:]
+    /// The operation a permission failure interrupted, replayed once elevated.
+    private var pendingWork: (() async throws -> Void)?
 
     init(label: String, startPath: String) {
         self.label = label
@@ -114,7 +126,10 @@ final class PaneModel: Identifiable {
         defer { isLoading = false }
         do {
             entries = try await access.list(path)
-            pendingElevation = nil
+            // Only clear the offer if nothing is waiting to be retried. A denied
+            // *operation* (say a delete) still lists fine, so reloading here
+            // used to wipe the banner the instant it appeared.
+            if pendingWork == nil { pendingElevation = nil }
             selection = []
         } catch {
             entries = []
@@ -154,22 +169,40 @@ final class PaneModel: Identifiable {
 
     /// User accepted the offer to retry as administrator.
     func requestElevation() async {
+        // Ask the server before asking the user. On a host with NOPASSWD sudo
+        // there is no password to give, so prompting for one would be theatre —
+        // and a prompt that accepts an empty answer teaches you the password
+        // didn't matter.
         if await access.hasElevationCredentials() {
             await applyElevation()
-        } else {
-            isAskingForSudoPassword = true
+            return
         }
+        if await access.elevationNeedsNoPassword() {
+            await applyElevation()
+            return
+        }
+        isAskingForSudoPassword = true
     }
 
     /// User supplied a sudo password.
     func submitSudoPassword(_ password: String) async {
         isAskingForSudoPassword = false
+        guard !password.isEmpty else {
+            errorMessage = "No password entered, so nothing was elevated."
+            return
+        }
         do {
             try await access.prepareElevation(password: password)
             await applyElevation()
         } catch {
             errorMessage = Self.message(error)
         }
+    }
+
+    func cancelSudoPrompt() {
+        isAskingForSudoPassword = false
+        pendingElevation = nil
+        pendingWork = nil
     }
 
     private func applyElevation() async {
@@ -182,59 +215,100 @@ final class PaneModel: Identifiable {
             errorMessage = Self.message(error)
             return
         }
+
         isElevated = true
         access.elevated = true
         pendingElevation = nil
+
+        // Re-run whatever was refused, now that we're elevated.
+        if let work = pendingWork {
+            pendingWork = nil
+            do {
+                try await work()
+            } catch {
+                errorMessage = Self.message(error)
+            }
+        }
         await load()
     }
 
+    /// Return to unprivileged access and wipe the cached sudo password, so
+    /// elevating again requires re-authenticating.
     func dropElevation() async {
         isElevated = false
         access.elevated = false
+        pendingElevation = nil
+        pendingWork = nil
+        await access.forgetElevationCredentials()
         await load()
     }
 
-    /// Retry a mutating operation elevated when it failed for permissions.
-    /// Returns true if the caller should consider the error handled.
-    private func offerElevation(after error: Error) -> Bool {
-        guard case TransferError.permissionDenied = error,
-              access.supportsElevation, !isElevated else { return false }
-        pendingElevation = .listing(path)
-        return true
+    /// True when `error` is a permission failure we could retry with sudo.
+    private func canOfferElevation(for error: Error) -> Bool {
+        guard case TransferError.permissionDenied = error else { return false }
+        return access.supportsElevation && !isElevated
     }
 
     // MARK: - Mutations
 
     func makeDirectory(named name: String) async {
         let full = access.join(path, name)
-        await perform { try await self.access.makeDirectory(full) }
+        await perform("create “\(name)”") { try await self.access.makeDirectory(full) }
     }
 
     func deleteSelected() async {
         let targets = selectedEntries
-        await perform {
+        let description = targets.count == 1
+            ? "delete “\(targets[0].name)”"
+            : "delete \(targets.count) items"
+        await perform(description) {
             for entry in targets { try await self.access.removeRecursively(entry) }
         }
     }
 
     func delete(_ entry: FileEntry) async {
-        await perform { try await self.access.removeRecursively(entry) }
+        await perform("delete “\(entry.name)”") {
+            try await self.access.removeRecursively(entry)
+        }
+    }
+
+    func delete(_ entries: [FileEntry]) async {
+        guard !entries.isEmpty else { return }
+        let description = entries.count == 1
+            ? "delete “\(entries[0].name)”"
+            : "delete \(entries.count) items"
+        await perform(description) {
+            for entry in entries { try await self.access.removeRecursively(entry) }
+        }
     }
 
     func rename(_ entry: FileEntry, to newName: String) async {
         let newPath = access.join(access.parent(of: entry.path), newName)
-        await perform { try await self.access.rename(entry.path, to: newPath) }
+        await perform("rename “\(entry.name)”") {
+            try await self.access.rename(entry.path, to: newPath)
+        }
     }
 
     /// Run a mutating operation, surface any error, then refresh the listing.
-    private func perform(_ work: @escaping () async throws -> Void) async {
+    ///
+    /// When the server refuses for permissions, the work is held so that
+    /// accepting the elevation offer re-runs the very thing that failed —
+    /// and the listing is deliberately *not* refreshed, because a successful
+    /// reload would clear the offer before it could be acted on.
+    private func perform(
+        _ description: String,
+        _ work: @escaping () async throws -> Void
+    ) async {
         errorMessage = nil
         do {
             try await work()
         } catch {
-            if !offerElevation(after: error) {
-                errorMessage = Self.message(error)
+            if canOfferElevation(for: error) {
+                pendingElevation = .operation(description)
+                pendingWork = work
+                return
             }
+            errorMessage = Self.message(error)
         }
         await load()
     }

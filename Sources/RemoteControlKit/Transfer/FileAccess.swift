@@ -139,4 +139,16 @@ public struct FileAccess: Sendable {
         guard let elevatable = client as? ElevatableClient else { return false }
         return await elevatable.canElevate()
     }
+
+    /// True when the server allows sudo with no password at all.
+    public func elevationNeedsNoPassword() async -> Bool {
+        guard let elevatable = client as? ElevatableClient else { return false }
+        return await elevatable.sudoWorksWithoutPassword()
+    }
+
+    /// Wipe any cached sudo password.
+    public func forgetElevationCredentials() async {
+        guard let elevatable = client as? ElevatableClient else { return }
+        await elevatable.forgetSudoPassword()
+    }
 }

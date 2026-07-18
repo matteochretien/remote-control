@@ -20,8 +20,17 @@ final class AppModel {
     // Sheet / overlay state
     var editingConnection: Connection?
     var inspecting: InspectionTarget?
-    var quickLookURL: URL?
     var alertMessage: String?
+
+    /// Bound to the Quick Look panel. When it closes, the downloaded preview is
+    /// deleted — previews are throwaway copies, not downloads the user asked for.
+    var quickLookURL: URL? {
+        didSet {
+            if let previous = oldValue, previous != quickLookURL {
+                RemoteFileOpener.discardPreview(previous)
+            }
+        }
+    }
 
     /// A file whose properties are on screen, with the pane it came from.
     struct InspectionTarget: Identifiable {
@@ -104,8 +113,10 @@ final class AppModel {
     }
 
     func disconnect(_ session: Session) async {
+        // Flush and clean up open copies before the client goes away, since
+        // pushing an edit back needs the connection.
+        await opener.stopWatching(sessionID: session.id)
         if let client = session.client { await client.disconnect() }
-        opener.stopWatching(sessionID: session.id)
         sessions.removeAll { $0.id == session.id }
         for pane in panes where pane.source == .session(session.id) {
             await pane.fallBackToLocal()
@@ -114,6 +125,13 @@ final class AppModel {
 
     func disconnectAll() async {
         for session in sessions { await disconnect(session) }
+    }
+
+    /// App is quitting: push back anything edited, delete cached copies, and
+    /// close every session so no sudo credential or socket outlives us.
+    func shutDown() async {
+        await opener.shutDown()
+        await disconnectAll()
     }
 
     // MARK: - Pane sources

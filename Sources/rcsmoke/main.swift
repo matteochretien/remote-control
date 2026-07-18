@@ -121,6 +121,30 @@ func run() async {
         } else {
             start = try await client.home()
         }
+        // RC_STREAM=1 publishes the given remote path on the loopback media
+        // server and blocks, so it can be exercised with curl or a player.
+        if ProcessInfo.processInfo.environment["RC_STREAM"] == "1" {
+            guard let target = explicitPath else {
+                FileHandle.standardError.write(Data("RC_STREAM needs a remote path argument\n".utf8))
+                exit(2)
+            }
+            guard let readable = client as? RandomAccessReadable else {
+                FileHandle.standardError.write(Data("\(connection.proto.displayName) can't do range reads\n".utf8))
+                exit(2)
+            }
+            let size = try await readable.fileSize(target)
+            let url = try await MediaStreamServer.shared.publish(
+                path: target,
+                name: (target as NSString).lastPathComponent,
+                size: size,
+                client: readable,
+                contentType: MediaKind.contentType(for: target)
+            )
+            print("  streaming \(size) bytes at:\n  \(url.absoluteString)\n  (ctrl-C to stop)")
+            try await Task.sleep(for: .seconds(600))
+            exit(0)
+        }
+
         // RC_SUDO=1 exercises the elevated (sudo over an SSH exec channel) path.
         // RC_SUDO_PASSWORD supplies the password when sudo isn't passwordless.
         let wantsSudo = ProcessInfo.processInfo.environment["RC_SUDO"] == "1"

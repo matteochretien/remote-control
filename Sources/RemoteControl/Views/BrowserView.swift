@@ -94,7 +94,7 @@ struct BrowserView: View {
             .buttonStyle(.glass)
             .badge(model.transfers.activeCount)
             .popover(isPresented: $showTransfers, arrowEdge: .bottom) {
-                TransferPanel(queue: model.transfers)
+                TransferPanel(queue: model.transfers, opener: model.opener)
             }
         }
         .lineLimit(1)
@@ -133,9 +133,14 @@ struct AdaptiveLabel: View {
 
 struct TransferPanel: View {
     @Bindable var queue: TransferQueue
+    @Bindable var opener: RemoteFileOpener
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if !opener.watches.isEmpty || !opener.streams.isEmpty {
+                openFilesSection
+                Divider()
+            }
             HStack {
                 Text("Transfers").font(.headline)
                 Spacer()
@@ -163,6 +168,53 @@ struct TransferPanel: View {
             }
         }
         .frame(width: 380)
+    }
+
+    /// Files currently open in another app. They're temporary copies, so this
+    /// says so and offers a way to finish with them without hunting for the app.
+    private var openFilesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Open Files").font(.headline)
+            Text("Temporary copies, removed when the app using them quits.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            ForEach(opener.watches) { watch in
+                HStack(spacing: 8) {
+                    Image(systemName: watch.isSyncing ? "arrow.up.circle" : "square.and.pencil")
+                        .foregroundStyle(.tint)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(watch.displayName).lineLimit(1).truncationMode(.middle)
+                        Text("editing · \(watch.route)")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Close") { Task { await opener.close(watch.id) } }
+                        .controlSize(.small)
+                        .help("Save any change back, then delete the local copy")
+                }
+            }
+
+            ForEach(opener.streams) { stream in
+                HStack(spacing: 8) {
+                    Image(systemName: "play.circle")
+                        .foregroundStyle(.tint)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(stream.displayName).lineLimit(1).truncationMode(.middle)
+                        Text("streaming — not downloaded")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Stop") { Task { await opener.stopStream(stream.id) } }
+                        .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
     }
 }
 

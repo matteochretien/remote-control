@@ -56,8 +56,13 @@ public protocol TransferClient: Sendable {
 public protocol ElevatableClient: TransferClient {
     /// True once a sudo password is cached, or once passwordless sudo is confirmed.
     func canElevate() async -> Bool
+    /// True when the server grants sudo with no password (NOPASSWD). Checked
+    /// before prompting, so we never ask for a password that isn't needed.
+    func sudoWorksWithoutPassword() async -> Bool
     /// Cache a sudo password for the lifetime of this session (memory only).
     func cacheSudoPassword(_ password: String) async
+    /// Wipe any cached sudo password immediately.
+    func forgetSudoPassword() async
     /// Verify that sudo works — with the cached password, or passwordless.
     /// Throws `.sudoPasswordRequired` when a password is needed and none is cached.
     func verifySudo() async throws
@@ -67,6 +72,16 @@ public protocol ElevatableClient: TransferClient {
     func elevatedMakeDirectory(_ path: String) async throws
     func elevatedRemove(_ entry: FileEntry) async throws
     func elevatedRename(_ from: String, to newPath: String) async throws
+}
+
+/// A client that can read an arbitrary byte range of a remote file.
+///
+/// This is what makes playback possible without downloading first: a media
+/// player seeks around a file, and range reads let us answer those seeks
+/// directly instead of staging the whole thing on disk.
+public protocol RandomAccessReadable: TransferClient {
+    func fileSize(_ path: String) async throws -> UInt64
+    func readRange(_ path: String, offset: UInt64, length: Int) async throws -> Data
 }
 
 /// Builds the right client for a connection. `secret` is the password or key

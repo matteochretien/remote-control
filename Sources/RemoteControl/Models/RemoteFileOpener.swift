@@ -5,17 +5,19 @@ import RemoteControlKit
 
 /// Opens remote files locally.
 ///
-/// **Quick Look** just needs a copy on disk, so it downloads to a cache and hands
-/// back the URL — nothing is written back.
+/// Three routes, chosen by what the file is and what the protocol can do:
 ///
-/// **Open in default app** is meant to feel transparent: the file is downloaded,
-/// handed to whatever app owns the type, and then watched. When that app saves,
-/// the change is pushed straight back to the server.
+/// * **Streamable media on a protocol that supports range reads** (SFTP) is
+///   published on a loopback HTTP server and handed to the player as a URL, so
+///   playback starts at once and seeking only fetches what it lands on.
+/// * **Everything else** is downloaded to a cache, opened with the user's
+///   default app, and watched — when that app saves, the change goes straight
+///   back to the server.
+/// * **Quick Look** just needs bytes on disk and never writes back.
 ///
-/// Saves are detected by polling modification date and size rather than by
-/// watching a file descriptor, because most Mac editors save atomically — they
-/// write a new file and rename it over the old one, which invalidates any fd or
-/// FSEvents watch on the original inode.
+/// Cached copies are temporary and cleaned up: when the app that opened them
+/// quits, when the session closes, when the app exits, and on next launch for
+/// anything left behind by a crash.
 @MainActor
 @Observable
 final class RemoteFileOpener {
@@ -27,14 +29,27 @@ final class RemoteFileOpener {
         let displayName: String
         let route: String
         let sessionID: UUID?
+        /// The app we handed the file to; when it quits, the copy is removed.
+        var owningPID: pid_t?
         var lastModified: Date
         var lastSize: UInt64
         /// Set while an upload is in flight so a slow write isn't sent twice.
         var isSyncing = false
     }
 
+    /// A file being served to a player rather than downloaded.
+    struct Stream: Identifiable {
+        let id = UUID()
+        let token: String
+        let displayName: String
+        let sessionID: UUID?
+        var owningPID: pid_t?
+    }
+
     private(set) var watches: [Watch] = []
+    private(set) var streams: [Stream] = []
     private var pollTask: Task<Void, Never>?
+    private var terminationObserver: (any NSObjectProtocol)?
     private unowned let transfers: TransferQueue
 
     /// Reported to the UI when a write-back fails.
@@ -42,6 +57,8 @@ final class RemoteFileOpener {
 
     init(transfers: TransferQueue) {
         self.transfers = transfers
+        Self.purgeStaleCache()
+        observeAppTermination()
     }
 
     // MARK: - Quick Look
@@ -54,9 +71,15 @@ final class RemoteFileOpener {
         return destination
     }
 
-    // MARK: - Open and sync back
+    /// Remove a preview copy once the panel has closed. Only ever touches our
+    /// own cache, so previewing a local file can't delete the original.
+    static func discardPreview(_ url: URL?) {
+        guard let url, url.path.contains("/RemoteControl/Preview/") else { return }
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
 
-    /// Download `entry`, open it with the user's default app, and push saves back.
+    // MARK: - Opening
+
     func open(
         _ entry: FileEntry,
         access: FileAccess,
@@ -70,7 +93,54 @@ final class RemoteFileOpener {
             return
         }
 
-        // Already open? Just bring it forward instead of clobbering local edits.
+        // Media on a range-capable protocol streams instead of downloading.
+        if MediaKind.isStreamable(entry.name),
+           let readable = access.client as? RandomAccessReadable {
+            await stream(entry, via: readable, route: route, sessionID: sessionID)
+            return
+        }
+
+        await downloadAndOpen(entry, access: access, route: route, sessionID: sessionID)
+    }
+
+    private func stream(
+        _ entry: FileEntry,
+        via readable: RandomAccessReadable,
+        route: String,
+        sessionID: UUID?
+    ) async {
+        do {
+            // Trust the listing's size, but fall back to a stat when it's absent.
+            let size = entry.size > 0 ? entry.size : try await readable.fileSize(entry.path)
+            let url = try await MediaStreamServer.shared.publish(
+                path: entry.path,
+                name: entry.name,
+                size: size,
+                client: readable,
+                contentType: MediaKind.contentType(for: entry.name)
+            )
+            let token = url.pathComponents.count > 1 ? url.pathComponents[1] : ""
+            let app = try? await NSWorkspace.shared.open(
+                url, configuration: NSWorkspace.OpenConfiguration()
+            )
+            streams.append(Stream(
+                token: token,
+                displayName: entry.name,
+                sessionID: sessionID,
+                owningPID: app?.processIdentifier
+            ))
+        } catch {
+            lastError = "Couldn’t stream \(entry.name): \(PaneModel.message(error))"
+        }
+    }
+
+    private func downloadAndOpen(
+        _ entry: FileEntry,
+        access: FileAccess,
+        route: String,
+        sessionID: UUID?
+    ) async {
+        // Already open? Bring it forward rather than clobbering local edits.
         if let existing = watches.first(where: { $0.remotePath == entry.path && $0.sessionID == sessionID }) {
             NSWorkspace.shared.open(existing.localURL)
             return
@@ -86,10 +156,14 @@ final class RemoteFileOpener {
         } catch {
             transfers.finish(ticket, state: .failed(PaneModel.message(error)))
             lastError = PaneModel.message(error)
+            try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
             return
         }
 
         let stamp = Self.stamp(of: destination)
+        let app = try? await NSWorkspace.shared.open(
+            destination, configuration: NSWorkspace.OpenConfiguration()
+        )
         watches.append(Watch(
             localURL: destination,
             remotePath: entry.path,
@@ -97,22 +171,76 @@ final class RemoteFileOpener {
             displayName: entry.name,
             route: route,
             sessionID: sessionID,
+            owningPID: app?.processIdentifier,
             lastModified: stamp.modified,
             lastSize: stamp.size
         ))
         startPolling()
-        NSWorkspace.shared.open(destination)
     }
 
-    /// Stop syncing files that belonged to a session that just closed.
-    func stopWatching(sessionID: UUID) {
-        watches.removeAll { $0.sessionID == sessionID }
-        if watches.isEmpty { pollTask?.cancel(); pollTask = nil }
+    // MARK: - Lifetime
+
+    /// The app holding a file quit: sync anything unsaved, then bin the copy.
+    private func observeAppTermination() {
+        terminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                    as? NSRunningApplication else { return }
+            let pid = app.processIdentifier
+            Task { @MainActor in await self?.appDidQuit(pid) }
+        }
     }
 
-    func stopWatching(id: Watch.ID) {
+    private func appDidQuit(_ pid: pid_t) async {
+        for watch in watches where watch.owningPID == pid {
+            await close(watch.id)
+        }
+        for stream in streams where stream.owningPID == pid {
+            await MediaStreamServer.shared.withdraw(token: stream.token)
+            streams.removeAll { $0.id == stream.id }
+        }
+    }
+
+    /// Stop syncing a file, pushing any last change back, and delete the copy.
+    func close(_ id: Watch.ID) async {
+        guard let watch = watches.first(where: { $0.id == id }) else { return }
+        let stamp = Self.stamp(of: watch.localURL)
+        if stamp.modified > watch.lastModified || stamp.size != watch.lastSize {
+            await pushBack(watch, stamp: stamp)
+        }
         watches.removeAll { $0.id == id }
+        // Each cached file lives in its own directory; take the whole thing.
+        try? FileManager.default.removeItem(at: watch.localURL.deletingLastPathComponent())
         if watches.isEmpty { pollTask?.cancel(); pollTask = nil }
+    }
+
+    /// Stop serving a streamed file.
+    func stopStream(_ id: Stream.ID) async {
+        guard let stream = streams.first(where: { $0.id == id }) else { return }
+        await MediaStreamServer.shared.withdraw(token: stream.token)
+        streams.removeAll { $0.id == id }
+    }
+
+    /// Drop everything belonging to a session that just closed.
+    func stopWatching(sessionID: UUID) async {
+        for watch in watches where watch.sessionID == sessionID {
+            await close(watch.id)
+        }
+        for stream in streams where stream.sessionID == sessionID {
+            await MediaStreamServer.shared.withdraw(token: stream.token)
+        }
+        streams.removeAll { $0.sessionID == sessionID }
+    }
+
+    /// Called on app quit: sync, then leave nothing behind.
+    func shutDown() async {
+        for watch in watches { await close(watch.id) }
+        await MediaStreamServer.shared.withdrawAll()
+        streams.removeAll()
+        Self.purgeCacheRoot()
     }
 
     // MARK: - Change detection
@@ -164,7 +292,7 @@ final class RemoteFileOpener {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Cache
 
     private static func stamp(of url: URL) -> (modified: Date, size: UInt64) {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
@@ -174,14 +302,37 @@ final class RemoteFileOpener {
         )
     }
 
-    /// A stable per-file location under Caches, keyed by a fresh UUID directory so
-    /// same-named files from different servers never collide.
-    private static func cacheURL(for name: String, folder: String) -> URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+    private static var cacheRoot: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
             .appendingPathComponent("RemoteControl", isDirectory: true)
+    }
+
+    /// A per-file directory, so same-named files from different servers never
+    /// collide and cleanup is a single directory removal.
+    private static func cacheURL(for name: String, folder: String) -> URL {
+        let base = cacheRoot
             .appendingPathComponent(folder, isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base.appendingPathComponent(name.isEmpty ? "file" : name)
+    }
+
+    private static func purgeCacheRoot() {
+        try? FileManager.default.removeItem(at: cacheRoot)
+    }
+
+    /// Remove anything a previous run left behind — a crash means `shutDown`
+    /// never ran, and those copies would otherwise linger indefinitely.
+    private static func purgeStaleCache() {
+        let fm = FileManager.default
+        for folder in ["Open", "Preview"] {
+            let directory = cacheRoot.appendingPathComponent(folder, isDirectory: true)
+            guard let entries = try? fm.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil
+            ) else { continue }
+            for entry in entries {
+                try? fm.removeItem(at: entry)
+            }
+        }
     }
 }

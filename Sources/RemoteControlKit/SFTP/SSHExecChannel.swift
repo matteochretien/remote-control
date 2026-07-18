@@ -50,7 +50,12 @@ enum SSHExec {
         }
 
         if let stdin {
-            while let chunk = stdin(), !chunk.isEmpty {
+            while var chunk = stdin(), !chunk.isEmpty {
+                defer {
+                    // This may be a credential on its way to `sudo -S`, so don't
+                    // leave the plaintext sitting in a freed buffer.
+                    chunk.resetBytes(in: 0..<chunk.count)
+                }
                 try chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                     var offset = 0
                     let base = raw.baseAddress!.assumingMemoryBound(to: CChar.self)

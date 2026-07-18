@@ -54,18 +54,35 @@ button).
 
 ### Files
 
-| Action | How |
+| Action | Shortcut |
 |---|---|
-| Open folder | Double-click |
-| Open file in its default app | Double-click or Return |
-| Quick Look | Select and press **Space** |
+| Open folder / file | **Return** or double-click |
+| Quick Look (read-only) | **Space** |
+| Rename | **F2** — Return confirms, Escape cancels |
+| Delete | **Cmd-Delete** — Return confirms in the dialog |
+| Go up a folder | **Backspace**, or Cmd-↑ |
+| Open selection | Cmd-↓ |
+| Clear selection | **Escape** |
 | Copy / move to the other pane | Context menu, or the arrow buttons in the bar |
 | Get Info (size, permissions, owner) | Context menu |
-| Rename / delete / new folder | Context menu and toolbar |
 
-Opening a remote file downloads it, hands it to the default app, and then
-**watches it — saving in that app uploads the change straight back**. Quick Look
-is read-only.
+### Opening files
+
+**Audio and video stream.** Rather than downloading first, the file is published
+on a loopback HTTP server (127.0.0.1 only, with a random per-file token) and the
+player is handed a URL. Playback starts immediately and seeking fetches only the
+bytes it lands on, so a multi-gigabyte film never has to come down in full. This
+needs byte-range reads, which SFTP supports; FTP and SMB fall back to
+downloading.
+
+**Everything else downloads, opens, and syncs back.** The copy is watched, and
+saving in the app that opened it uploads the change to the server automatically.
+
+**Temporary copies are cleaned up** — when the app that opened them quits, when
+the session disconnects, when RemoteControl quits, and on next launch for
+anything a crash left behind. Quick Look previews are deleted as soon as the
+panel closes. The **Transfers** popover lists what's currently open and lets you
+close an item early (saving any pending change first).
 
 ### Elevated (sudo) access over SFTP
 
@@ -74,12 +91,31 @@ offers **Retry as Admin**. RemoteControl then runs the operation through `sudo`
 on a parallel SSH exec channel (the SFTP subsystem itself has no notion of
 privilege escalation).
 
-The sudo password is asked for once and held **in memory for that session only** —
-never written to disk or the Keychain. It's used solely to refresh sudo's
-credential timestamp (`sudo -v`), after which commands run under `sudo -n`, which
-keeps stdin free for file data. Passwordless (NOPASSWD) sudo is detected and used
-without prompting. The pane shows an **Admin** badge while elevated; click it to
-drop back to normal privileges.
+Passwordless (NOPASSWD) sudo is **probed first**, so on a host that doesn't want a
+password you are never asked for one. The pane shows an **Admin** badge while
+elevated; clicking it returns to normal privileges *and wipes the credential*.
+
+#### How the sudo password is handled
+
+It is never persisted. It does not go to disk, the Keychain, `connections.json`,
+any log, or the process arguments. It exists only in the memory of the running
+app, and only for as long as it's useful:
+
+| Protection | Detail |
+|---|---|
+| Storage | A manually allocated buffer (`SecureBytes`), not a `String` or `Array` — the runtime is free to copy and reallocate those, leaving plaintext in freed memory. |
+| Erasure | Zeroed with `memset_s`, which the optimiser may not elide as a dead store, unlike `memset`. |
+| Idle expiry | Wiped after **5 minutes** unused, mirroring sudo's own `timestamp_timeout` so the cache never outlives what the server honours. |
+| Explicit wipe | On disconnect, on leaving admin mode, on app quit, and immediately if the server rejects it. |
+| In transit | Written to `sudo -S` once to refresh its timestamp, then the buffer that carried it is zeroed. Real commands run under `sudo -n`, so the password is never sent again and stdin stays free for file data. |
+| Core dumps | Disabled at launch (`RLIMIT_CORE = 0`) so a crash can't spill it to disk. |
+| Never logged | It is not interpolated into any error, message, or command string. |
+
+**The honest limits.** The password necessarily exists as a `String` first, inside
+the SwiftUI field that collected it, and those copies are outside our control.
+Nothing here defends against malware already running as your user, a debugger
+attached to the process, or memory paged to an unencrypted swap file. This
+reduces the window and the number of copies; it is not a guarantee.
 
 ## Trying the engine without the GUI — `rc-smoke`
 
