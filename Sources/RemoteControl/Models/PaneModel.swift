@@ -57,6 +57,15 @@ final class PaneModel: Identifiable {
         visibleEntries.filter { selection.contains($0.id) }
     }
 
+    func entry(id: FileEntry.ID) -> FileEntry? {
+        visibleEntries.first { $0.id == id }
+    }
+
+    /// Entries for a set of row ids, in the order they appear on screen.
+    func entries(ids: Set<FileEntry.ID>) -> [FileEntry] {
+        visibleEntries.filter { ids.contains($0.id) }
+    }
+
     var hiddenCount: Int { entries.count - entries.visible(showingHidden: false).count }
     var isLocal: Bool { access.isLocal }
     var canElevate: Bool { access.supportsElevation }

@@ -182,27 +182,53 @@ struct FileBrowserPane: View {
             ForEach(pane.visibleEntries) { entry in
                 FileRow(entry: entry)
                     .tag(entry.id)
-                    .simultaneousGesture(TapGesture(count: 2).onEnded {
-                        Task { await activate(entry) }
-                    })
-                    .contextMenu { contextMenu(for: entry) }
             }
         }
         .listStyle(.inset)
         .alternatingRowBackgrounds()
         .scrollContentBackground(.hidden)
         .surface()
-        // Space is the system-wide Quick Look gesture.
-        .onKeyPress(.space) {
-            guard let entry = pane.selectedEntries.first else { return .ignored }
-            Task { await app.quickLook(entry, from: pane) }
-            return .handled
-        }
-        .onKeyPress(.return) {
-            guard let entry = pane.selectedEntries.first else { return .ignored }
+        // Let AppKit's table own the interaction. This gives full-row hit
+        // testing (no dead zones past the file name), double-click as the
+        // primary action, and right-click selecting the row it was invoked on —
+        // all the things a hand-rolled tap gesture on the row got wrong.
+        .contextMenu(forSelectionType: FileEntry.ID.self) { ids in
+            rowMenu(for: ids)
+        } primaryAction: { ids in
+            guard let entry = ids.first.flatMap({ pane.entry(id: $0) }) else { return }
             Task { await activate(entry) }
-            return .handled
         }
+        .onKeyPress(.space) { quickLookSelection() }
+        .onKeyPress(.return) { openSelection() }
+        // Finder's navigation shortcuts.
+        .onKeyPress(keys: [.upArrow, .downArrow, .delete], phases: .down) { press in
+            guard press.modifiers.contains(.command) else { return .ignored }
+            switch press.key {
+            case .upArrow:
+                Task { await pane.goUp() }
+                return .handled
+            case .downArrow:
+                return openSelection()
+            case .delete:
+                guard !pane.selectedEntries.isEmpty else { return .ignored }
+                Task { await pane.deleteSelected() }
+                return .handled
+            default:
+                return .ignored
+            }
+        }
+    }
+
+    private func quickLookSelection() -> KeyPress.Result {
+        guard let entry = pane.selectedEntries.first else { return .ignored }
+        Task { await app.quickLook(entry, from: pane) }
+        return .handled
+    }
+
+    private func openSelection() -> KeyPress.Result {
+        guard let entry = pane.selectedEntries.first else { return .ignored }
+        Task { await activate(entry) }
+        return .handled
     }
 
     /// Double-click / Return: folders navigate, files open in their default app.
@@ -214,44 +240,68 @@ struct FileBrowserPane: View {
         }
     }
 
+    /// Menu for a right-click. `ids` is empty when the click landed on empty
+    /// space below the rows, which gets the folder-level menu instead.
     @ViewBuilder
-    private func contextMenu(for entry: FileEntry) -> some View {
-        // Act on the whole selection when the clicked row is part of it.
-        let targets = pane.selection.contains(entry.id) && pane.selectedEntries.count > 1
-            ? pane.selectedEntries
-            : [entry]
+    private func rowMenu(for ids: Set<FileEntry.ID>) -> some View {
+        let targets = pane.entries(ids: ids)
 
-        Button("Open") { Task { await activate(entry) } }
-        if !entry.isDirectory {
-            Button("Quick Look") { Task { await app.quickLook(entry, from: pane) } }
-                .keyboardShortcut(.space, modifiers: [])
-        }
+        if targets.isEmpty {
+            emptySpaceMenu
+        } else {
+            let single = targets.count == 1 ? targets[0] : nil
 
-        Divider()
-
-        Button(transferVerb(plural: targets.count > 1)) {
-            Task { await app.transfer(targets, from: pane, to: otherPane, move: false) }
-        }
-        Button("Move to \(otherPane.title)") {
-            Task { await app.transfer(targets, from: pane, to: otherPane, move: true) }
-        }
-
-        Divider()
-
-        Button("Rename…") {
-            renameText = entry.name
-            renameTarget = entry
-        }
-        .disabled(targets.count > 1)
-        Button("Delete", role: .destructive) {
-            Task {
-                for target in targets { await pane.delete(target) }
+            Button("Open") {
+                if let single { Task { await activate(single) } }
             }
+            .disabled(single == nil)
+
+            if let single, !single.isDirectory {
+                Button("Quick Look") { Task { await app.quickLook(single, from: pane) } }
+            }
+
+            Divider()
+
+            Button(transferVerb(plural: targets.count > 1)) {
+                Task { await app.transfer(targets, from: pane, to: otherPane, move: false) }
+            }
+            Button("Move to \(otherPane.title)") {
+                Task { await app.transfer(targets, from: pane, to: otherPane, move: true) }
+            }
+
+            Divider()
+
+            Button("Rename…") {
+                if let single {
+                    renameText = single.name
+                    renameTarget = single
+                }
+            }
+            .disabled(single == nil)
+
+            Button("Delete", role: .destructive) {
+                Task {
+                    for target in targets { await pane.delete(target) }
+                }
+            }
+
+            Divider()
+
+            Button("Get Info") {
+                if let single { app.inspect(single, from: pane) }
+            }
+            .disabled(single == nil)
         }
+    }
 
+    @ViewBuilder
+    private var emptySpaceMenu: some View {
+        Button("New Folder…") { showNewFolder = true }
+        Button("Refresh") { Task { await pane.load() } }
         Divider()
-
-        Button("Get Info") { app.inspect(entry, from: pane) }
+        Button(pane.showHiddenFiles ? "Hide Hidden Files" : "Show Hidden Files") {
+            pane.showHiddenFiles.toggle()
+        }
     }
 
     /// "Download to …" when the other side is this Mac, otherwise "Copy to …".
@@ -281,22 +331,26 @@ struct FileRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .opacity(entry.isHidden ? 0.55 : 1)
+
             Spacer(minLength: 8)
-            if !entry.isDirectory {
-                Text(FileManager.sizeString(entry.size))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .layoutPriority(1)
-            }
-            if let modified = entry.modified {
-                Text(modified, format: .dateTime.year().month().day())
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 88, alignment: .trailing)
-                    .layoutPriority(1)
-            }
+
+            // Fixed-width columns, always present, so values line up down the
+            // list instead of shifting when a folder has no size or date.
+            Text(entry.isDirectory ? "—" : FileManager.sizeString(entry.size))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 66, alignment: .trailing)
+            Text(entry.modified.map { $0.formatted(.dateTime.year().month().day()) } ?? "")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .frame(width: 84, alignment: .trailing)
         }
-        .padding(.vertical, 1)
+        .lineLimit(1)
+        .padding(.vertical, 3)
+        // Make the whole row width clickable — without this the trailing empty
+        // space past the file name is a dead zone.
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -375,12 +429,20 @@ struct Breadcrumb: View {
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
-                    Button(segment.name == "/" ? "Root" : segment.name) {
+                    Button {
                         onNavigate(segment.path)
+                    } label: {
+                        Text(segment.name == "/" ? "Root" : segment.name)
+                            .font(.caption.weight(index == segments.count - 1 ? .semibold : .regular))
+                            .foregroundStyle(index == segments.count - 1 ? .primary : .secondary)
+                            // Pad inside the label so the clickable area covers
+                            // the gap around the text, not just the glyphs.
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3)
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .font(.caption.weight(index == segments.count - 1 ? .semibold : .regular))
-                    .foregroundStyle(index == segments.count - 1 ? .primary : .secondary)
+                    .help(segment.path)
                 }
             }
             .padding(.horizontal, 10)
