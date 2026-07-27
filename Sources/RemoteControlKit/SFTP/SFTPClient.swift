@@ -138,46 +138,69 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         }
     }
 
-    /// Authenticate using the ssh-agent referenced by $SSH_AUTH_SOCK.
+    /// Authenticate using an ssh-agent. Tries every plausible agent socket, not
+    /// just $SSH_AUTH_SOCK: GUI launches inherit launchd's value, which points at
+    /// Apple's built-in agent (`/var/run/com.apple.launchd.*/Listeners`) — it
+    /// connects fine but holds no identities, so trusting it blindly means agent
+    /// auth only works when the app is launched from a shell.
     private func authenticateWithAgent(session: OpaquePointer, username: String) throws {
-        // GUI launch contexts (Finder/Xcode) may not inherit SSH_AUTH_SOCK, so
-        // resolve a usable agent socket and set it before libssh2 reads it.
-        let socketPath = Self.resolveAgentSocket()
+        let candidates = Self.agentSocketCandidates()
+        guard !candidates.isEmpty else {
+            throw TransferError.authenticationFailed(
+                "No ssh-agent socket found. Unlock Bitwarden and enable its SSH agent, then try again.")
+        }
 
+        var sawIdentities = false
+        for socketPath in candidates {
+            // libssh2's agent API reads SSH_AUTH_SOCK, so point it at this candidate.
+            setenv("SSH_AUTH_SOCK", socketPath, 1)
+            switch try tryAgent(session: session, username: username) {
+            case .authenticated: return
+            case .rejected: sawIdentities = true
+            case .noIdentities: break
+            }
+        }
+
+        throw TransferError.authenticationFailed(
+            sawIdentities
+                ? "ssh-agent offered keys but none were accepted by the server."
+                : "ssh-agent has no identities. Unlock Bitwarden and enable its SSH agent.")
+    }
+
+    private enum AgentOutcome {
+        case authenticated
+        case rejected      // the agent had keys, the server turned them all down
+        case noIdentities  // unreachable or empty agent
+    }
+
+    /// Try every identity held by the agent currently named by $SSH_AUTH_SOCK.
+    private func tryAgent(session: OpaquePointer, username: String) throws -> AgentOutcome {
         guard let agent = libssh2_agent_init(session) else {
             throw TransferError.authenticationFailed("Could not initialise ssh-agent support")
         }
         defer { libssh2_agent_free(agent) }
 
-        guard libssh2_agent_connect(agent) == 0 else {
-            let where_ = socketPath ?? "not found"
-            throw TransferError.authenticationFailed(
-                "Could not connect to ssh-agent (SSH_AUTH_SOCK=\(where_)). Unlock Bitwarden and enable its SSH agent, then try again.")
-        }
+        guard libssh2_agent_connect(agent) == 0 else { return .noIdentities }
         defer { libssh2_agent_disconnect(agent) }
 
-        guard libssh2_agent_list_identities(agent) == 0 else {
-            throw TransferError.authenticationFailed("Could not list ssh-agent identities")
-        }
+        guard libssh2_agent_list_identities(agent) == 0 else { return .noIdentities }
+
+        var hadIdentities = false
 
         var prev: UnsafeMutablePointer<libssh2_agent_publickey>? = nil
-        var triedAny = false
         while true {
             var identity: UnsafeMutablePointer<libssh2_agent_publickey>? = nil
             let rc = libssh2_agent_get_identity(agent, &identity, prev)
             if rc == 1 { break }                 // reached the end of the list
             if rc < 0 { break }
             guard let identity else { break }
-            triedAny = true
+            hadIdentities = true
             if libssh2_agent_userauth(agent, username, identity) == 0 {
-                return                            // authenticated
+                return .authenticated
             }
             prev = identity
         }
-        throw TransferError.authenticationFailed(
-            triedAny
-                ? "ssh-agent offered keys but none were accepted by the server."
-                : "ssh-agent has no identities. Unlock Bitwarden and enable its SSH agent.")
+        return hadIdentities ? .rejected : .noIdentities
     }
 
     private func disconnectSync() {
@@ -346,31 +369,26 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
 
     // MARK: - Helpers
 
-    /// Determine which ssh-agent socket to use and make sure SSH_AUTH_SOCK points
-    /// at it (libssh2's agent API reads that variable). Prefers an already-valid
-    /// SSH_AUTH_SOCK, then falls back to well-known agent socket locations — most
-    /// importantly the Bitwarden agent — so the app works when launched from
-    /// Finder or Xcode, which don't always inherit the login shell's environment.
-    static func resolveAgentSocket() -> String? {
+    /// Agent sockets worth trying, best first: the well-known third-party agents
+    /// (Bitwarden, 1Password) ahead of $SSH_AUTH_SOCK. The environment value goes
+    /// last because in a GUI launch it comes from launchd and names Apple's empty
+    /// built-in agent; in a shell launch the real agent is usually already in the
+    /// list above anyway. Only existing paths are returned.
+    static func agentSocketCandidates() -> [String] {
         let fm = FileManager.default
-
-        if let existing = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"],
-           !existing.isEmpty, fm.fileExists(atPath: existing) {
-            return existing
-        }
-
         let home = fm.homeDirectoryForCurrentUser.path
-        let candidates = [
+        var paths = [
             home + "/.bitwarden-ssh-agent.sock",
             home + "/Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock",
             home + "/.1password/agent.sock",
             home + "/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
         ]
-        for path in candidates where fm.fileExists(atPath: path) {
-            setenv("SSH_AUTH_SOCK", path, 1)
-            return path
+        if let existing = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !existing.isEmpty {
+            paths.append(existing)
         }
-        return ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
+
+        var seen = Set<String>()
+        return paths.filter { seen.insert($0).inserted && fm.fileExists(atPath: $0) }
     }
 
     /// Classify a failed SFTP call. `LIBSSH2_FX_PERMISSION_DENIED` is turned into a
