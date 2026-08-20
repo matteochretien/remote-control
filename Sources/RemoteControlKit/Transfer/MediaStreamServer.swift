@@ -97,7 +97,8 @@ public actor MediaStreamServer {
         }
 
         let assignedPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            var resumed = false
+            // Only ever touched from the listener's own queue, which is serial.
+            nonisolated(unsafe) var resumed = false
             listener.stateUpdateHandler = { state in
                 guard !resumed else { return }
                 switch state {
@@ -173,6 +174,27 @@ public actor MediaStreamServer {
             return
         }
 
+        // A client that can stream the whole range on one connection should:
+        // the chunk loop below costs a round trip per 256 KB, which is nothing
+        // on a protocol with an open handle (SFTP, SMB) and ruinous on one
+        // where every read is a fresh request (WebDAV, FTP).
+        if let streamer = item.client as? RangeStreamable {
+            do {
+                try await streamer.streamRange(item.path, range: start..<(start + length)) { chunk in
+                    // Blocking here is the back-pressure: it stops the fetch
+                    // outrunning the player instead of buffering the film in
+                    // memory, and it's how a player that hung up (a seek, a
+                    // closed window) puts a stop to the bytes still coming.
+                    guard Self.sendBlocking(connection, chunk) else { throw StreamStopped.listenerGone }
+                }
+            } catch {
+                // A seek closes this connection and opens another; there's
+                // nothing to report and nobody left to report it to.
+            }
+            connection.cancel()
+            return
+        }
+
         var offset = start
         var remaining = length
         let chunkSize = 256 * 1024
@@ -239,6 +261,27 @@ public actor MediaStreamServer {
         }
 
         return Request(method: method, token: token, range: range)
+    }
+
+    /// The player went away mid-stream.
+    private enum StreamStopped: Error { case listenerGone }
+
+    /// Send and wait, for the streaming path.
+    ///
+    /// Its caller is a chunk callback on the transfer's own thread, not an
+    /// async context, and waiting for the send to land is the whole point:
+    /// that's what keeps the fetch in step with the player.
+    private static func sendBlocking(_ connection: NWConnection, _ data: Data) -> Bool {
+        let finished = DispatchSemaphore(value: 0)
+        // Written on the connection's queue, read after the wait — the
+        // semaphore is the ordering.
+        nonisolated(unsafe) var succeeded = false
+        connection.send(content: data, completion: .contentProcessed { error in
+            succeeded = error == nil
+            finished.signal()
+        })
+        finished.wait()
+        return succeeded
     }
 
     @discardableResult

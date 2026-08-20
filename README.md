@@ -1,6 +1,6 @@
 # RemoteControl
 
-A native macOS client for **SFTP, FTP, and SMB** with a two-pane browser.
+A native macOS client for **SFTP, FTP, SMB and WebDAV** with a two-pane browser.
 SFTP authenticates through the **ssh-agent** at `$SSH_AUTH_SOCK` (e.g. the
 **Bitwarden** SSH agent), or via key files / passwords.
 
@@ -35,12 +35,19 @@ open build/RemoteControl.app
 
 Click **+** in the sidebar: name, protocol, host, port, username, then an
 authentication method — **ssh-agent** (SFTP), **private key file**, **password**,
-or **anonymous** (FTP). **Test Connection** verifies the settings before saving.
+**access token** (WebDAV bearer) or **anonymous** (FTP, public WebDAV).
+**Test Connection** verifies the settings before saving.
 
 Several servers can be connected at once; each shows a status dot in the sidebar.
 
 For **SMB**, leaving the share name empty makes the root of the connection list
 every share on the server, so you can browse into whichever you want.
+
+For **WebDAV**, set **Base path** to where the DAV tree starts — Nextcloud and
+ownCloud serve it from `/remote.php/dav/files/<username>`, others from the host
+root (leave it empty). **Use HTTPS** is on by default and picks port 443; turning
+it off moves to 80 and warns you that the password would cross the network in
+the clear.
 
 ### The two panes
 
@@ -50,14 +57,15 @@ remembers where you were per source. **Server-to-server transfers** are just a
 matter of pointing one pane at each — the file is relayed through your Mac.
 
 Per pane: navigate, refresh, create folders, and toggle **hidden files** (the eye
-button).
+button). A pane showing **This Mac** or a mounted disk can hand what it's looking
+at to **Finder** — the selection, or the folder itself when nothing is selected.
 
 ### Files
 
 | Action | Shortcut |
 |---|---|
 | Open folder / file | **Return** or double-click |
-| Quick Look (read-only) | **Space** |
+| Quick Look (read-only) | **Space** — ↑/↓ (or ←/→) move the preview through the folder |
 | Rename | **F2** — Return confirms, Escape cancels |
 | Delete | **Cmd-Delete** — Return confirms in the dialog |
 | Go up a folder | **Backspace**, or Cmd-↑ |
@@ -65,15 +73,25 @@ button).
 | Clear selection | **Escape** |
 | Copy / move to the other pane | Context menu, or the arrow buttons in the bar |
 | Get Info (size, permissions, owner) | Context menu |
+| Show in Finder (local panes) | **Cmd-Shift-F**, the Finder button, or the context menu |
 
 ### Opening files
 
-**Audio and video stream** on **all three protocols** — SFTP (`libssh2_sftp_seek64`),
-SMB (`FileReader.read(offset:length:)`) and FTP (libcurl `CURLOPT_RANGE`, i.e.
-`REST`). Rather than downloading first, the file is published on a loopback HTTP
+**Audio and video stream** on **every protocol** — SFTP (`libssh2_sftp_seek64`),
+SMB (`FileReader.read(offset:length:)`), FTP (libcurl `CURLOPT_RANGE`, i.e.
+`REST`) and WebDAV (an HTTP `Range` header). Rather than downloading first, the file is published on a loopback HTTP
 server (127.0.0.1 only, with a random per-file token) and the player is handed a
 URL, so playback starts immediately and seeking fetches only the bytes it lands
 on. A multi-gigabyte film never has to come down in full.
+
+A protocol with an open handle (SFTP, SMB) is fed in 256 KB reads, which cost a
+single round trip each. One where every read is a fresh request — **WebDAV** (an
+HTTP request) or **FTP** (a whole login: connect, `USER`/`PASS`, `PASV`, `REST`,
+`RETR`) — implements `RangeStreamable` instead, so the player's range becomes a
+*single* upstream request whose bytes are forwarded as they arrive. The chunked
+loop is invisible on a LAN and reduces a remote server to a stutter: measured
+against a server with 50 ms of per-request overhead, streaming an 8 MB range is
+**~30x** faster on both protocols.
 
 **Everything else downloads, opens, and syncs back.** The copy is watched, and
 saving in the app that opened it uploads the change to the server automatically.
@@ -130,6 +148,9 @@ swift build --product rc-smoke
 .build/debug/rc-smoke ftp  your-host 21 -        anonymous
 .build/debug/rc-smoke smb  your-host 445 youruser password:secret ShareName
 .build/debug/rc-smoke smb  your-host 445 youruser password:secret -    # list shares
+.build/debug/rc-smoke webdav cloud.example.com 443 alice password:secret /remote.php/dav/files/alice
+.build/debug/rc-smoke webdav dav.example.com 443 alice token:xoxb-... -
+RC_PLAINTEXT=1 .build/debug/rc-smoke webdav nas.lan 80 alice password:secret /dav
 
 # Exercise the sudo path headlessly:
 RC_SUDO=1 RC_SUDO_PASSWORD=hunter2 \
@@ -154,7 +175,7 @@ parser, sorting/hidden filtering, and shell-quoting safety.
 | Component | Location | Notes |
 |---|---|---|
 | Shared types | `Sources/RemoteControlShared` | `Connection`, `FileEntry`, `ConnectionStore`, Keychain, path helpers |
-| Engine | `Sources/RemoteControlKit` | SFTP (libssh2), FTP (libcurl via `CCurlShim`), SMB (`SMBClient`) |
+| Engine | `Sources/RemoteControlKit` | SFTP (libssh2), FTP (libcurl via `CCurlShim`), SMB (`SMBClient`), WebDAV (`URLSession`) |
 | GUI app | `Sources/RemoteControl` | SwiftUI, two-pane browser |
 | CLI harness | `Sources/rcsmoke` | Headless testing |
 

@@ -32,6 +32,8 @@ final class PaneModel: Identifiable {
     private(set) var source: PaneSource = .local
     private(set) var access: FileAccess = .local
     var title: String
+    /// Icon for whatever this pane is pointed at — a Mac, a disk, a server.
+    private(set) var symbol: String = "desktopcomputer"
 
     var path: String
     /// Everything the server returned, before hidden-file filtering.
@@ -41,6 +43,9 @@ final class PaneModel: Identifiable {
     var isLoading = false
     var errorMessage: String?
 
+    /// True while the breadcrumb is swapped for an editable path field.
+    var isEditingPath = false
+
     /// Set when a listing failed with permission denied on a protocol that can
     /// elevate; the pane shows an offer to retry as administrator.
     var pendingElevation: PendingElevation?
@@ -48,6 +53,15 @@ final class PaneModel: Identifiable {
     var isAskingForSudoPassword = false
     /// Once on, every operation in this pane goes through sudo.
     private(set) var isElevated = false
+
+    /// Folder sizes worked out on request, keyed by path. Folders don't carry a
+    /// size of their own in any of these protocols — the number has to be
+    /// gathered by walking the tree — so it's shown only where asked for.
+    private(set) var folderSizes: [String: FolderSize] = [:]
+    /// Measurements under way, so the row can say so and a second request for
+    /// the same folder doesn't start a second walk.
+    private(set) var measuring: Set<String> = []
+    private var measurementTasks: [String: Task<Void, Never>] = [:]
 
     /// Per-source path memory, so switching a pane back restores where you were.
     private var rememberedPaths: [PaneSource: String] = [:]
@@ -90,14 +104,18 @@ final class PaneModel: Identifiable {
         _ newSource: PaneSource,
         access newAccess: FileAccess,
         title newTitle: String,
+        symbol newSymbol: String,
         defaultPath: String
     ) async {
         guard newSource != source else { return }
         rememberedPaths[source] = path
+        // Measurements belong to the server they were taken on.
+        cancelMeasurements()
 
         source = newSource
         access = newAccess
         title = newTitle
+        symbol = newSymbol
         isElevated = false
         pendingElevation = nil
         selection = []
@@ -105,17 +123,82 @@ final class PaneModel: Identifiable {
         await load()
     }
 
-    /// Drop back to the local disk — used when the session a pane points at closes.
+    /// Drop back to the home folder — used when the session a pane points at
+    /// closes, or when the disk it was showing is unmounted.
     func fallBackToLocal() async {
         rememberedPaths[source] = path
         source = .local
         access = .local
         title = "This Mac"
+        symbol = "desktopcomputer"
         isElevated = false
         pendingElevation = nil
         selection = []
         path = rememberedPaths[.local] ?? LocalFileSystem.homeDirectory
         await load()
+    }
+
+    // MARK: - Folder sizes
+
+    /// Work out how big some folders are, and remember the answers.
+    ///
+    /// None of these protocols reports a folder's total in a listing — a folder
+    /// has no size of its own, only the sum of what's under it — so this is
+    /// asked for rather than shown by default: on a big tree it's real work,
+    /// and doing it to every folder you happened to scroll past would be rude
+    /// to the server.
+    func measureSizes(of entries: [FileEntry]) {
+        for entry in entries where entry.isDirectory {
+            measure(entry)
+        }
+    }
+
+    private func measure(_ entry: FileEntry) {
+        let path = entry.path
+        guard measurementTasks[path] == nil else { return }
+        measuring.insert(path)
+        folderSizes[path] = nil
+
+        let access = access
+        measurementTasks[path] = Task { [weak self] in
+            let result: FolderSize?
+            do {
+                result = try await access.folderSize(of: path) { partial in
+                    Task { @MainActor [weak self] in
+                        // Only while it's still the one being measured — a
+                        // late update mustn't overwrite a finished figure.
+                        guard self?.measuring.contains(path) == true else { return }
+                        self?.folderSizes[path] = partial
+                    }
+                }
+            } catch {
+                result = nil  // cancelled, or the folder went away
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let result { folderSizes[path] = result } else { folderSizes[path] = nil }
+                measuring.remove(path)
+                measurementTasks[path] = nil
+            }
+        }
+    }
+
+    /// The measured size of a folder, once there is one.
+    func folderSize(of entry: FileEntry) -> FolderSize? {
+        folderSizes[entry.path]
+    }
+
+    func isMeasuring(_ entry: FileEntry) -> Bool {
+        measuring.contains(entry.path)
+    }
+
+    /// Stop everything in flight and forget what was measured. Called when the
+    /// pane changes server, and when the app shuts down.
+    func cancelMeasurements() {
+        for task in measurementTasks.values { task.cancel() }
+        measurementTasks = [:]
+        measuring = []
+        folderSizes = [:]
     }
 
     // MARK: - Navigation
@@ -152,6 +235,39 @@ final class PaneModel: Identifiable {
     func open(_ entry: FileEntry) async {
         guard entry.isDirectory else { return }
         await navigate(to: entry.path)
+    }
+
+    /// Go to a path the user typed into the address field.
+    ///
+    /// Unlike the breadcrumb, this can name somewhere that doesn't exist, so the
+    /// pane only moves once the listing comes back: a typo leaves you in the
+    /// folder you were in, with the reason, instead of on a blank screen.
+    func navigate(toTyped input: String) async {
+        isEditingPath = false
+        let target = access.resolve(input, from: path)
+        guard !target.isEmpty else { return }
+        guard target != path else { return }
+
+        isLoading = true
+        errorMessage = nil
+        do {
+            let listed = try await access.list(target)
+            isLoading = false
+            path = target
+            entries = listed
+            selection = []
+            // Same rule as `load`: an offer still waiting to be retried survives.
+            if pendingWork == nil { pendingElevation = nil }
+        } catch {
+            isLoading = false
+            // A folder that exists but is closed to us is worth moving into: the
+            // usual permission banner then offers to open it with sudo.
+            if case TransferError.permissionDenied = error, access.supportsElevation, !isElevated {
+                await navigate(to: target)
+            } else {
+                errorMessage = Self.message(error)
+            }
+        }
     }
 
     func goUp() async {

@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import RemoteControlKit
 
 struct FileBrowserPane: View {
@@ -10,16 +12,19 @@ struct FileBrowserPane: View {
     @State private var renameTarget: FileEntry?
     @State private var renameText = ""
     @State private var sudoPassword = ""
-    @FocusState private var listFocused: Bool
 
     private var otherPane: PaneModel { app.other(than: pane) }
 
     var body: some View {
         VStack(spacing: 8) {
             headerBar
-            Breadcrumb(path: pane.path, isLocal: pane.isLocal) { target in
-                Task { await pane.navigate(to: target) }
-            }
+            Breadcrumb(
+                path: pane.path,
+                isLocal: pane.isLocal,
+                isEditing: $pane.isEditingPath,
+                onNavigate: { target in Task { await pane.navigate(to: target) } },
+                onSubmit: { typed in Task { await pane.navigate(toTyped: typed) } }
+            )
             if pane.pendingElevation != nil { elevationBanner }
             fileList
                 .overlay { if pane.isLoading { ProgressView().controlSize(.small) } }
@@ -88,16 +93,20 @@ struct FileBrowserPane: View {
 
     private var sourcePicker: some View {
         Menu {
-            ForEach(Array(app.availableSources.enumerated()), id: \.offset) { _, option in
-                Button {
-                    Task { await app.select(option.source, in: pane) }
-                } label: {
-                    Label(option.title, systemImage: option.symbol)
+            // Disks come and go while the app is running, so this list is built
+            // fresh each time the menu opens — a key plugged in a second ago is
+            // already there.
+            Section("Locations") {
+                ForEach(app.localSources) { sourceButton($0) }
+            }
+            if !app.serverSources.isEmpty {
+                Section("Servers") {
+                    ForEach(app.serverSources) { sourceButton($0) }
                 }
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: pane.isLocal ? "desktopcomputer" : "network")
+                Image(systemName: pane.symbol)
                     .foregroundStyle(.tint)
                 Text(pane.title)
                     .font(.headline)
@@ -111,6 +120,14 @@ struct FileBrowserPane: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .help("Choose what this pane shows")
+    }
+
+    private func sourceButton(_ option: AppModel.SourceOption) -> some View {
+        Button {
+            Task { await app.select(option.source, in: pane) }
+        } label: {
+            Label(option.title, systemImage: option.symbol)
+        }
     }
 
     private var adminBadge: some View {
@@ -139,6 +156,20 @@ struct FileBrowserPane: View {
                 .help("Refresh")
             Button { showNewFolder = true } label: { Image(systemName: "folder.badge.plus") }
                 .help("New folder")
+            Button {
+                app.revealInFinder(pane.selectedEntries, in: pane)
+            } label: {
+                Image(systemName: "arrow.up.forward.app")
+            }
+            .disabled(!app.canRevealInFinder(pane))
+            .help(pane.selection.isEmpty
+                  ? "Open this folder in Finder"
+                  : "Show the selection in Finder")
+            Button { app.openInTerminal(pane) } label: { Image(systemName: "terminal") }
+                .disabled(!app.canOpenTerminal(in: pane))
+                .help(pane.isLocal
+                      ? "Open a terminal in this folder"
+                      : "Open an SSH session on \(pane.title) in this folder")
             Button {
                 pane.showHiddenFiles.toggle()
             } label: {
@@ -194,60 +225,60 @@ struct FileBrowserPane: View {
     // MARK: - List
 
     private var fileList: some View {
-        List(selection: $pane.selection) {
-            ForEach(pane.visibleEntries) { entry in
-                FileRow(entry: entry)
-                    .tag(entry.id)
-            }
-        }
-        .listStyle(.inset)
-        .alternatingRowBackgrounds()
-        .scrollContentBackground(.hidden)
+        FileTable(
+            entries: pane.visibleEntries,
+            selection: $pane.selection,
+            folderSizes: pane.folderSizes,
+            measuring: pane.measuring,
+            scrollToken: pane.path,
+            quickLook: app.quickLookState(for: pane),
+            activate: { entry in Task { await activate(entry) } },
+            // Menu commands act on whichever pane you last worked in.
+            becameActive: { app.markActive(pane) },
+            keyCommand: handle(_:),
+            preview: { entry in app.showQuickLook(entry, from: pane) },
+            previewEnded: {
+                // Only when it's still ours: the other pane may have just taken
+                // the panel over, and its preview mustn't be thrown away.
+                if app.quickLookState(for: pane) != nil { app.closeQuickLook() }
+            },
+            dragItem: { entry in FileDrag.pasteboardItem(for: entry, in: pane, app: app) },
+            acceptDrop: { pasteboard, folder, move in
+                accept(pasteboard, into: folder ?? pane.path, move: move)
+            },
+            menu: { ids in NSHostingMenu(rootView: rowMenu(for: ids)) }
+        )
         .surface()
-        // Menu commands act on whichever pane you last worked in.
-        .focused($listFocused)
-        .onChange(of: listFocused) { _, focused in
-            if focused { app.markActive(pane) }
+    }
+
+    // MARK: - Keys and drops
+
+    private func handle(_ key: FileTable.Key) {
+        switch key {
+        case .quickLook: _ = quickLookSelection()
+        case .open: _ = openSelection()
+        case .clearSelection: pane.selection = []
+        case .rename: _ = beginRename()
         }
-        .onChange(of: pane.selection) { _, _ in app.markActive(pane) }
-        // Let AppKit's table own the interaction. This gives full-row hit
-        // testing (no dead zones past the file name), double-click as the
-        // primary action, and right-click selecting the row it was invoked on —
-        // all the things a hand-rolled tap gesture on the row got wrong.
-        .contextMenu(forSelectionType: FileEntry.ID.self) { ids in
-            rowMenu(for: ids)
-        } primaryAction: { ids in
-            guard let entry = ids.first.flatMap({ pane.entry(id: $0) }) else { return }
-            Task { await activate(entry) }
+    }
+
+    /// Take a drop into `directory`.
+    ///
+    /// A drag that began in one of our own panes names the rows it carries,
+    /// which is what lets a server-to-server drop go straight across without
+    /// the bytes ever reaching this Mac; anything else is files from Finder.
+    /// The work is started and the drop reported as accepted — the table wants
+    /// its answer now, and a transfer takes as long as it takes.
+    private func accept(_ pasteboard: NSPasteboard, into directory: String, move: Bool) -> Bool {
+        let payloads = FileDrag.payloads(on: pasteboard)
+        if !payloads.isEmpty {
+            Task { await app.receiveDrop(payloads, onto: pane, directory: directory, move: move) }
+            return true
         }
-        .onKeyPress(.space) { quickLookSelection() }
-        .onKeyPress(.return) { openSelection() }
-        .onKeyPress(.escape) {
-            guard !pane.selection.isEmpty else { return .ignored }
-            pane.selection = []
-            return .handled
-        }
-        // F2 renames, as it does in most file managers.
-        .onKeyPress(.functionF2) { beginRename() }
-        .onKeyPress(keys: [.upArrow, .downArrow, .delete], phases: .down) { press in
-            switch press.key {
-            case .delete where press.modifiers.contains(.command):
-                // Cmd-Delete deletes, with a confirmation whose default button
-                // is Delete so Return confirms immediately.
-                confirmDelete(pane.selectedEntries)
-                return pane.selectedEntries.isEmpty ? .ignored : .handled
-            // Bare Backspace is handled by BackspaceNavigation's event monitor,
-            // because the table view underneath this List eats Delete before
-            // SwiftUI's key handlers ever run.
-            case .upArrow where press.modifiers.contains(.command):
-                Task { await pane.goUp() }
-                return .handled
-            case .downArrow where press.modifiers.contains(.command):
-                return openSelection()
-            default:
-                return .ignored
-            }
-        }
+        let urls = FileDrag.fileURLs(on: pasteboard)
+        guard !urls.isEmpty else { return false }
+        Task { await app.receiveDrop(urls, onto: pane, directory: directory) }
+        return true
     }
 
     /// Start renaming the selected item. Confirmation is Return, cancel Escape —
@@ -263,7 +294,7 @@ struct FileBrowserPane: View {
 
     private func quickLookSelection() -> KeyPress.Result {
         guard let entry = pane.selectedEntries.first else { return .ignored }
-        Task { await app.quickLook(entry, from: pane) }
+        app.showQuickLook(entry, from: pane)
         return .handled
     }
 
@@ -294,8 +325,14 @@ struct FileBrowserPane: View {
             }
             .disabled(single == nil)
 
-            if let single, !single.isDirectory {
-                Button("Quick Look") { Task { await app.quickLook(single, from: pane) } }
+            // A folder has a preview too, but only when it's on this Mac —
+            // there is nothing to download for one on a server.
+            if let single, pane.isLocal || !single.isDirectory {
+                Button("Quick Look") { app.showQuickLook(single, from: pane) }
+            }
+
+            if app.canRevealInFinder(pane) {
+                Button("Show in Finder") { app.revealInFinder(targets, in: pane) }
             }
 
             Divider()
@@ -321,6 +358,14 @@ struct FileBrowserPane: View {
 
             Divider()
 
+            let folders = targets.filter(\.isDirectory)
+            if !folders.isEmpty {
+                Button(folders.count == 1 ? "Calculate Size" : "Calculate Sizes") {
+                    pane.measureSizes(of: folders)
+                }
+                .help("Add up everything inside, which the server doesn't report on its own")
+            }
+
             Button("Get Info") {
                 if let single { app.inspect(single, from: pane) }
             }
@@ -332,6 +377,12 @@ struct FileBrowserPane: View {
     private var emptySpaceMenu: some View {
         Button("New Folder…") { showNewFolder = true }
         Button("Refresh") { Task { await pane.load() } }
+        Divider()
+        if app.canRevealInFinder(pane) {
+            Button("Open in Finder") { app.revealInFinder([], in: pane) }
+        }
+        Button("Open in Terminal") { app.openInTerminal(pane) }
+            .disabled(!app.canOpenTerminal(in: pane))
         Divider()
         Button(pane.showHiddenFiles ? "Hide Hidden Files" : "Show Hidden Files") {
             pane.showHiddenFiles.toggle()
@@ -348,49 +399,6 @@ struct FileBrowserPane: View {
             return "Upload \(noun) to \(otherPane.title)"
         }
         return "Copy \(noun) to \(otherPane.title)"
-    }
-}
-
-extension KeyEquivalent {
-    /// SwiftUI has no constant for the function keys. AppKit reports them in the
-    /// Unicode private-use area — F2 is `NSF2FunctionKey`, U+F705.
-    static let functionF2 = KeyEquivalent(Character(UnicodeScalar(0xF705)!))
-}
-
-// MARK: - Row
-
-struct FileRow: View {
-    let entry: FileEntry
-
-    var body: some View {
-        HStack(spacing: 9) {
-            Image(systemName: entry.symbol)
-                .foregroundStyle(entry.isDirectory ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                .frame(width: 18)
-            Text(entry.name)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .opacity(entry.isHidden ? 0.55 : 1)
-
-            Spacer(minLength: 8)
-
-            // Fixed-width columns, always present, so values line up down the
-            // list instead of shifting when a folder has no size or date.
-            Text(entry.isDirectory ? "—" : FileManager.sizeString(entry.size))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 66, alignment: .trailing)
-            Text(entry.modified.map { $0.formatted(.dateTime.year().month().day()) } ?? "")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .frame(width: 84, alignment: .trailing)
-        }
-        .lineLimit(1)
-        .padding(.vertical, 3)
-        // Make the whole row width clickable — without this the trailing empty
-        // space past the file name is a dead zone.
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
 }
 
@@ -436,11 +444,17 @@ struct SudoPasswordSheet: View {
 
 // MARK: - Breadcrumb
 
-/// Clickable path segments for quick navigation up the tree.
+/// Clickable path segments for quick navigation up the tree — and, when clicked
+/// anywhere that isn't a segment, an editable field for typing a location.
 struct Breadcrumb: View {
     let path: String
     let isLocal: Bool
+    @Binding var isEditing: Bool
     let onNavigate: (String) -> Void
+    let onSubmit: (String) -> Void
+
+    @State private var draft = ""
+    @FocusState private var fieldFocused: Bool
 
     private var segments: [(name: String, path: String)] {
         let parts = path.split(separator: "/").map(String.init)
@@ -465,6 +479,50 @@ struct Breadcrumb: View {
     }
 
     var body: some View {
+        Group {
+            if isEditing { editor } else { trail }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+        .overlay { Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1) }
+    }
+
+    private var editor: some View {
+        TextField("Path", text: $draft)
+            .textFieldStyle(.plain)
+            .font(.caption)
+            .focused($fieldFocused)
+            // Seed from the pane's own path each time the field opens, so an
+            // abandoned edit never comes back on the next click.
+            .onAppear { draft = path }
+            // Focus in a `task` rather than `onAppear`: asking for first
+            // responder in the same pass that creates the field is a coin flip.
+            .task { fieldFocused = true }
+            .onSubmit { onSubmit(draft) }
+            // Escape leaves without going anywhere, as it does in Finder's
+            // Go to Folder sheet.
+            .onExitCommand { isEditing = false }
+            // Clicking away is an abandonment too — a field that stays open
+            // behind you would swallow the next keystroke meant for the list.
+            .onChange(of: fieldFocused) { _, focused in
+                if !focused { isEditing = false }
+            }
+            // Matches the segments' insets (10 on the row + 5 on the label), so
+            // the text sits where the path was and the bar keeps its height.
+            .padding(.horizontal, 15)
+            .padding(.vertical, 8)
+    }
+
+    private var trail: some View {
+        segmentRow
+            // Blank space in the bar starts an edit, the way an address bar
+            // does. Segment buttons are hit first, so they still navigate.
+            .contentShape(Capsule())
+            .onTapGesture { isEditing = true }
+            .help("Click the path to type a location")
+    }
+
+    private var segmentRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 3) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
@@ -474,7 +532,13 @@ struct Breadcrumb: View {
                             .foregroundStyle(.tertiary)
                     }
                     Button {
-                        onNavigate(segment.path)
+                        // The last segment is where we already are, so navigating
+                        // would do nothing; give the click a use instead.
+                        if index == segments.count - 1 {
+                            isEditing = true
+                        } else {
+                            onNavigate(segment.path)
+                        }
                     } label: {
                         Text(segment.name == "/" ? "Root" : segment.name)
                             .font(.caption.weight(index == segments.count - 1 ? .semibold : .regular))
@@ -486,14 +550,11 @@ struct Breadcrumb: View {
                             .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help(segment.path)
+                    .help(index == segments.count - 1 ? "Type a location" : segment.path)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
-        .overlay { Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1) }
     }
 }

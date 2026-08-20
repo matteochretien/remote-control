@@ -174,8 +174,8 @@ final class RemoteFileOpener {
         let destination = Self.cacheURL(for: entry.name, folder: "Open")
         let ticket = transfers.begin(name: entry.name, route: "\(route) → open", direction: .download)
         do {
-            try await access.download(entry.path, to: destination) { [weak self] fraction in
-                Task { @MainActor in self?.transfers.update(ticket, progress: fraction) }
+            try await access.download(entry.path, to: destination) { [weak self] progress in
+                Task { @MainActor in self?.transfers.update(ticket, progress: progress) }
             }
             transfers.finish(ticket, state: .completed)
         } catch {
@@ -304,8 +304,8 @@ final class RemoteFileOpener {
             direction: .upload
         )
         do {
-            try await watch.access.upload(watch.localURL, to: watch.remotePath) { [weak self] fraction in
-                Task { @MainActor in self?.transfers.update(ticket, progress: fraction) }
+            try await watch.access.upload(watch.localURL, to: watch.remotePath) { [weak self] progress in
+                Task { @MainActor in self?.transfers.update(ticket, progress: progress) }
             }
             transfers.finish(ticket, state: .completed)
         } catch {

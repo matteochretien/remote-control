@@ -49,6 +49,16 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>   <true/>
     <key>NSPrincipalClass</key>          <string>NSApplication</string>
     <key>LSApplicationCategoryType</key> <string>public.app-category.utilities</string>
+    <!-- The private pasteboard type a drag between the two panes carries.
+         Declared so the system knows it by name; it never leaves the app. -->
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>  <string>com.matteochretien.remotecontrol.file-drag</string>
+            <key>UTTypeDescription</key> <string>RemoteControl pane drag</string>
+            <key>UTTypeConformsTo</key>  <array><string>public.data</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

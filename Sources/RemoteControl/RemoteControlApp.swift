@@ -134,6 +134,31 @@ struct RemoteControlApp: App {
                 }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
 
+                // Finder's shortcut for the same idea: type where you want to go.
+                // It turns the pane's breadcrumb into a field rather than opening
+                // a sheet, so the path you're editing stays in place.
+                Button("Go to Folder…") {
+                    model.activePane.isEditingPath = true
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+
+                Divider()
+                // Finder has nowhere to go for a server pane; the action says
+                // so itself rather than sitting there disabled — see the note
+                // above about why nothing in here is `.disabled`.
+                Button("Show in Finder") {
+                    let pane = model.activePane
+                    model.revealInFinder(pane.selectedEntries, in: pane)
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+
+                // Remote panes get an ssh session on the same folder; the action
+                // reports it itself when the pane's protocol has no shell.
+                Button("Open in Terminal") {
+                    model.openInTerminal(model.activePane)
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+
                 Divider()
                 Button("Refresh") {
                     let pane = model.activePane

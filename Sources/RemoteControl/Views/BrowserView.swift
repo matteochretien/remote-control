@@ -83,6 +83,15 @@ struct BrowserView: View {
 
             if model.transfers.hasActivity {
                 ProgressView().controlSize(.small)
+                // The live figure, right where the transfer is started from:
+                // it's the quickest way to tell whether a server is the
+                // bottleneck or the limit you set is.
+                if let speed = model.transfers.speedSummary, !compact {
+                    Text(speed)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                }
             }
 
             Button {
@@ -94,7 +103,7 @@ struct BrowserView: View {
             .buttonStyle(.glass)
             .badge(model.transfers.activeCount)
             .popover(isPresented: $showTransfers, arrowEdge: .bottom) {
-                TransferPanel(queue: model.transfers, opener: model.opener)
+                TransferPanel(model: model)
             }
         }
         .lineLimit(1)
@@ -132,8 +141,13 @@ struct AdaptiveLabel: View {
 // MARK: - Transfer panel
 
 struct TransferPanel: View {
-    @Bindable var queue: TransferQueue
-    @Bindable var opener: RemoteFileOpener
+    // Plain rather than @Bindable: the two throttle pickers need bindings that
+    // push through the model (so every live session hears about the change),
+    // not ones that write a property behind its back.
+    let model: AppModel
+
+    private var queue: TransferQueue { model.transfers }
+    private var opener: RemoteFileOpener { model.opener }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -143,13 +157,24 @@ struct TransferPanel: View {
             }
             HStack {
                 Text("Transfers").font(.headline)
+                if let speed = queue.speedSummary {
+                    Text(speed)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
+                if queue.retryableItems.count > 1 {
+                    Button("Retry All") { Task { await model.retryAllFailed() } }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.tint)
+                }
                 Button("Clear") { queue.clearCompleted() }
                     .buttonStyle(.plain)
                     .foregroundStyle(.tint)
-                    .disabled(!queue.items.contains { $0.state != .running })
+                    .disabled(!queue.items.contains { $0.state.isFinished })
             }
             .padding(12)
+            throttleSection
             Divider()
             if queue.items.isEmpty {
                 Text("No transfers yet")
@@ -159,7 +184,9 @@ struct TransferPanel: View {
                 ScrollView {
                     VStack(spacing: 8) {
                         ForEach(queue.items) { item in
-                            TransferRow(item: item)
+                            TransferRow(item: item) {
+                                Task { await model.retry(item) }
+                            }
                         }
                     }
                     .padding(12)
@@ -168,6 +195,55 @@ struct TransferPanel: View {
             }
         }
         .frame(width: 380)
+    }
+
+    /// Live throttle. Changing either control reaches transfers that are
+    /// already running, so this is the place to come when a copy is in the way
+    /// of whatever else the machine is meant to be doing.
+    private var throttleSection: some View {
+        HStack(spacing: 10) {
+            Picker("Speed", selection: speedBinding) {
+                ForEach(TransferPolicy.speedChoices, id: \.self) { choice in
+                    Text(TransferPolicy.speedLabel(choice)).tag(choice)
+                }
+            }
+            .fixedSize()
+
+            Picker("Connections", selection: connectionsBinding) {
+                ForEach(TransferPolicy.connectionChoices, id: \.self) { choice in
+                    Text(TransferPolicy.connectionLabel(choice)).tag(choice)
+                }
+            }
+            .fixedSize()
+            .help("Connections opened per server. More is usually faster, up to "
+                  + "the point where the server or the link gives out.")
+            Spacer(minLength: 0)
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+    }
+
+    private var speedBinding: Binding<Int> {
+        Binding(
+            get: { model.throttle.policy.speedLimitKiBps },
+            set: { newValue in
+                var policy = model.throttle.policy
+                policy.speedLimitKiBps = newValue
+                Task { await model.setThrottle(policy) }
+            }
+        )
+    }
+
+    private var connectionsBinding: Binding<Int> {
+        Binding(
+            get: { model.throttle.policy.maxConnections },
+            set: { newValue in
+                var policy = model.throttle.policy
+                policy.maxConnections = newValue
+                Task { await model.setThrottle(policy) }
+            }
+        )
     }
 
     /// Files currently open in another app. They're temporary copies, so this
@@ -220,11 +296,12 @@ struct TransferPanel: View {
 
 struct TransferRow: View {
     let item: TransferQueue.Item
+    var retry: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: item.direction.symbol)
-                .foregroundStyle(.tint)
+            Image(systemName: symbol)
+                .foregroundStyle(isRetrying ? AnyShapeStyle(.orange) : AnyShapeStyle(.tint))
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.name).lineLimit(1).truncationMode(.middle)
@@ -234,14 +311,53 @@ struct TransferRow: View {
                     .lineLimit(1)
                 switch item.state {
                 case .running:
-                    ProgressView(value: item.progress)
+                    // Indeterminate when the size is unknown (an FTP listing
+                    // that didn't say), rather than a bar stuck at zero.
+                    if item.bytesTotal > 0 {
+                        ProgressView(value: item.progress)
+                    } else {
+                        ProgressView().progressViewStyle(.linear)
+                    }
+                    if !item.detail.isEmpty {
+                        Text(item.detail)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                case .retrying(let reason):
+                    // Say what went wrong and that something is being done
+                    // about it — a bar that simply stops looks like a hang.
+                    Text("Retrying (\(item.attempt) of \(item.maxAttempts)) — \(reason)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
                 case .completed:
-                    Text("Completed").font(.caption).foregroundStyle(.green)
+                    HStack(spacing: 6) {
+                        Text("Completed").font(.caption).foregroundStyle(.green)
+                        if item.bytesTotal > 0 {
+                            Text(TransferQueue.Item.size(item.bytesTotal))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
                 case .failed(let message):
                     Text(message).font(.caption).foregroundStyle(.orange).lineLimit(2)
                 }
             }
-            Spacer()
+            Spacer(minLength: 4)
+            if case .failed = item.state, item.retryContext != nil {
+                Button("Retry", action: retry)
+                    .controlSize(.small)
+                    .help("Try this file again")
+            }
         }
+    }
+
+    private var isRetrying: Bool {
+        if case .retrying = item.state { return true }
+        return false
+    }
+
+    private var symbol: String {
+        isRetrying ? "arrow.clockwise" : item.direction.symbol
     }
 }

@@ -10,6 +10,7 @@ import RemoteControlKit
 //   rc-smoke ftp  <host> <port> <user> password:<pw>       [remotePath]
 //   rc-smoke ftp  <host> <port> -      anonymous           [remotePath]
 //   rc-smoke smb  <host> <port> <user> password:<pw> <share> [remotePath]
+//   rc-smoke webdav <host> <port> <user> password:<pw> <basePath> [remotePath]
 //
 // It connects, resolves the home/start directory, lists it, and prints entries.
 
@@ -24,14 +25,23 @@ func usageAndExit() -> Never {
       rc-smoke ftp  <host> <port> -      anonymous           [remotePath]
       rc-smoke smb  <host> <port> <user> password:<pw> <share> [remotePath]
       rc-smoke smb  <host> <port> <user> password:<pw> -       (lists all shares)
+      rc-smoke webdav <host> <port> <user> password:<pw> <basePath> [remotePath]
+      rc-smoke webdav <host> <port> -    anonymous       -        [remotePath]
+
+    WebDAV takes the URL path its tree starts at as the sixth argument
+    ("-" for the host root), e.g. /remote.php/dav/files/alice. It speaks
+    https unless RC_PLAINTEXT=1 is set; use "token:<t>" to send a bearer
+    token instead of a password.
 
     Use "password:-" to read the password from $RC_PASSWORD instead of argv,
     keeping it out of shell history and the process list.
 
     Environment:
       RC_PASSWORD=<pw>       password when the auth spec is "password:-"
+      RC_PLAINTEXT=1         speak http rather than https (WebDAV only)
       RC_SUDO=1              list via sudo on an SSH exec channel (SFTP only)
       RC_SUDO_PASSWORD=<pw>  password for sudo, when it isn't passwordless
+      RC_IDLE_SECONDS=<n>    sit idle for n seconds, then list again
     """
     FileHandle.standardError.write(Data((text + "\n").utf8))
     exit(2)
@@ -42,8 +52,9 @@ func parse() -> (Connection, String?, String?) {
     guard args.count >= 5 else { usageAndExit() }
 
     guard let proto = ConnectionProtocol(rawValue: args[0].lowercased()) else { usageAndExit() }
+    let useTLS = ProcessInfo.processInfo.environment["RC_PLAINTEXT"] != "1"
     let host = args[1]
-    let port = Int(args[2]) ?? proto.defaultPort
+    let port = Int(args[2]) ?? proto.defaultPort(secure: useTLS)
     let user = args[3] == "-" ? "" : args[3]
     let authSpec = args[4]
 
@@ -67,6 +78,9 @@ func parse() -> (Connection, String?, String?) {
     } else if authSpec.hasPrefix("password:") {
         authKind = .password
         secret = String(authSpec.dropFirst("password:".count))
+    } else if authSpec.hasPrefix("token:") {
+        authKind = .token
+        secret = String(authSpec.dropFirst("token:".count))
     } else if authSpec.hasPrefix("key:") {
         authKind = .keyFile
         let rest = String(authSpec.dropFirst("key:".count))
@@ -81,11 +95,17 @@ func parse() -> (Connection, String?, String?) {
     }
 
     var share: String?
+    var basePath: String?
     var pathArgIndex = 5
     if proto == .smb {
         guard args.count >= 6 else { usageAndExit() }
         // "-" means no share: browse the server's share list at the root.
         share = args[5] == "-" ? nil : args[5]
+        pathArgIndex = 6
+    } else if proto == .webdav {
+        guard args.count >= 6 else { usageAndExit() }
+        // "-" means the tree starts at the host's root.
+        basePath = args[5] == "-" ? nil : args[5]
         pathArgIndex = 6
     }
     let remotePath = args.count > pathArgIndex ? args[pathArgIndex] : ""
@@ -99,6 +119,8 @@ func parse() -> (Connection, String?, String?) {
         authKind: authKind,
         privateKeyPath: keyPath,
         shareName: share,
+        basePath: basePath,
+        useTLS: useTLS,
         remotePath: remotePath
     )
     return (connection, secret, remotePath.isEmpty ? nil : remotePath)
@@ -175,6 +197,16 @@ func run() async {
                 kind, mode, flag, size as NSString, owner as NSString, entry.name
             ))
         }
+        // RC_IDLE_SECONDS=<n> goes quiet for a while and then lists again — the
+        // shape of the bug where a server (or a firewall) closes an idle session
+        // and the next call dies with "Unable to send FXP_OPEN* (-43)".
+        if let idle = ProcessInfo.processInfo.environment["RC_IDLE_SECONDS"].flatMap(Double.init), idle > 0 {
+            print("\n  idling \(Int(idle))s, then listing again…")
+            try await Task.sleep(for: .seconds(idle))
+            let again = try await client.list(start)
+            print("  ✓ still working after idle — \(again.count) item(s)")
+        }
+
         await client.disconnect()
         print("\n✓ OK — \(entries.count) item(s)")
     } catch {

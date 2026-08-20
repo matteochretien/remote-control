@@ -6,6 +6,10 @@ struct PropertiesView: View {
     let target: AppModel.InspectionTarget
     @Environment(\.dismiss) private var dismiss
 
+    /// Filled in as the folder is walked. Nil until the first numbers arrive.
+    @State private var folderSize: FolderSize?
+    @State private var sizeFailure: String?
+
     private var entry: FileEntry { target.entry }
 
     var body: some View {
@@ -17,9 +21,13 @@ struct PropertiesView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     section("General") {
                         row("Kind", kindDescription)
-                        row("Size", entry.isDirectory ? "—" : FileManager.sizeString(entry.size))
-                        if !entry.isDirectory && entry.size > 0 {
-                            row("Bytes", entry.size.formatted(.number) + " bytes")
+                        if entry.isDirectory {
+                            folderSizeRow
+                        } else {
+                            row("Size", FileManager.sizeString(entry.size))
+                            if entry.size > 0 {
+                                row("Bytes", entry.size.formatted(.number) + " bytes")
+                            }
                         }
                         row("Where", target.paneTitle)
                         row("Path", entry.path, monospaced: true, selectable: true)
@@ -52,6 +60,22 @@ struct PropertiesView: View {
                 }
                 .padding(20)
             }
+            // Folders have no size of their own in any of these protocols, so
+            // it has to be gathered by walking the tree. Starting when the
+            // sheet opens means the number is usually there by the time you've
+            // read the rest; leaving the sheet cancels the walk.
+            .task(id: entry.path) {
+                guard entry.isDirectory else { return }
+                do {
+                    folderSize = try await target.access.folderSize(of: entry.path) { partial in
+                        Task { @MainActor in folderSize = partial }
+                    }
+                } catch is CancellationError {
+                    // Sheet dismissed; nothing to report.
+                } catch {
+                    sizeFailure = PaneModel.message(error)
+                }
+            }
 
             Divider()
             HStack {
@@ -63,6 +87,41 @@ struct PropertiesView: View {
             .padding(16)
         }
         .frame(width: 460, height: 520)
+    }
+
+    /// The running total while the folder is being walked, then the answer.
+    @ViewBuilder
+    private var folderSizeRow: some View {
+        if let failure = sizeFailure {
+            row("Size", failure)
+        } else if let size = folderSize {
+            row("Size", size.formattedBytes)
+            row("Contents", contentsDescription(size))
+            row("Bytes", size.bytes.formatted(.number) + " bytes")
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("Size")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 78, alignment: .trailing)
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Adding up…").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.callout)
+        }
+    }
+
+    private func contentsDescription(_ size: FolderSize) -> String {
+        var text = "\(size.files.formatted()) \(size.files == 1 ? "file" : "files")"
+        if size.folders > 0 {
+            text += " in \(size.folders.formatted()) \(size.folders == 1 ? "folder" : "folders")"
+        }
+        if size.isPartial {
+            text += " — some folders couldn't be read"
+        }
+        return text
     }
 
     private var header: some View {

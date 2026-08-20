@@ -1,5 +1,4 @@
 import SwiftUI
-import QuickLook
 import RemoteControlKit
 
 struct ContentView: View {
@@ -31,7 +30,7 @@ struct ContentView: View {
     }
 }
 
-/// Sheets and the Quick Look panel.
+/// Sheets.
 ///
 /// Split out of `ContentView.body` — with everything inline the type checker
 /// took long enough that SourceKit gave up, which shows up as red squiggles and
@@ -47,7 +46,6 @@ private struct SheetPresentation: ViewModifier {
             .sheet(item: $model.inspecting) { target in
                 PropertiesView(target: target)
             }
-            .quickLookPreview($model.quickLookURL)
     }
 }
 
@@ -56,6 +54,7 @@ private struct AlertPresentation: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .modifier(CollisionAlert(model: model))
             .alert(
                 model.pendingDeletion?.prompt ?? "Delete?",
                 isPresented: Binding(
@@ -90,5 +89,37 @@ private struct AlertPresentation: ViewModifier {
             } message: { message in
                 Text(message)
             }
+    }
+}
+
+/// Asked before a transfer overwrites anything, so a copy into a folder that
+/// already holds those names is a decision rather than a surprise.
+///
+/// The transfer is suspended on this answer — it's `await`ing the button — so
+/// every path out of the alert has to answer it, including the one Escape takes.
+private struct CollisionAlert: ViewModifier {
+    @Bindable var model: AppModel
+
+    func body(content: Content) -> some View {
+        content.alert(
+            model.collisionPrompt?.title ?? "",
+            isPresented: Binding(
+                get: { model.collisionPrompt != nil },
+                // Dismissed without a button — Escape, say. Answering here is
+                // what keeps the waiting transfer from hanging; a button that
+                // has already answered makes this a no-op.
+                set: { showing in if !showing { model.answerCollision(.cancel) } }
+            ),
+            presenting: model.collisionPrompt
+        ) { prompt in
+            Button("Replace", role: .destructive) { model.answerCollision(.replace) }
+            Button("Keep Both") { model.answerCollision(.keepBoth) }
+            if prompt.canSkip {
+                Button("Skip These") { model.answerCollision(.skip) }
+            }
+            Button("Cancel", role: .cancel) { model.answerCollision(.cancel) }
+        } message: { prompt in
+            Text(prompt.message)
+        }
     }
 }

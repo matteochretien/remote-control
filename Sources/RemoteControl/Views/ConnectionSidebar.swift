@@ -4,6 +4,31 @@ import RemoteControlKit
 struct ConnectionSidebar: View {
     @Bindable var model: AppModel
 
+    /// A group name being typed — for a new one, or a rename.
+    private enum GroupPrompt: Identifiable {
+        case create(Connection)
+        case rename(String)
+
+        var id: String {
+            switch self {
+            case .create(let connection): return "create:\(connection.id)"
+            case .rename(let group): return "rename:\(group)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .create: return "New Group"
+            case .rename(let group): return "Rename “\(group)”"
+            }
+        }
+    }
+
+    @State private var groupPrompt: GroupPrompt?
+    @State private var groupName = ""
+
+    private var store: ConnectionStore { model.store }
+
     var body: some View {
         VStack(spacing: 0) {
             if model.store.connections.isEmpty {
@@ -24,6 +49,28 @@ struct ConnectionSidebar: View {
             }
         }
         .navigationTitle("Servers")
+        .alert(
+            groupPrompt?.title ?? "",
+            isPresented: Binding(
+                get: { groupPrompt != nil },
+                set: { if !$0 { groupPrompt = nil } }
+            ),
+            presenting: groupPrompt
+        ) { prompt in
+            TextField("Name", text: $groupName)
+            Button("OK") {
+                let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty {
+                    switch prompt {
+                    case .create(let connection): store.setGroup(name, for: connection)
+                    case .rename(let group): store.renameGroup(group, to: name)
+                    }
+                }
+                groupPrompt = nil
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) { groupPrompt = nil }
+        }
     }
 
     private var emptyState: some View {
@@ -41,10 +88,20 @@ struct ConnectionSidebar: View {
         .frame(maxWidth: .infinity)
     }
 
+    /// One flat list: group headings and servers together.
+    ///
+    /// Headings are rows rather than SwiftUI `Section`s so that a server can be
+    /// dragged under a different one — that's what changes its group, with no
+    /// drag source of our own. A row that starts its own drag leaves the table
+    /// wedged inside `mouseDown:`, which is what `Views/FileTable.swift` exists
+    /// to explain; the list's built-in reordering is the one safe way in.
     private var connectionList: some View {
         List {
-            Section("Servers") {
-                ForEach(model.store.connections) { connection in
+            ForEach(store.arrangement) { row in
+                switch row {
+                case .heading(let group):
+                    heading(group)
+                case .server(let connection):
                     ConnectionRow(
                         connection: connection,
                         state: model.state(for: connection),
@@ -55,8 +112,34 @@ struct ConnectionSidebar: View {
                     .contextMenu { menu(for: connection) }
                 }
             }
+            .onMove { offsets, destination in
+                store.apply(ConnectionStore.rearranging(
+                    store.arrangement, from: offsets, to: destination
+                ))
+            }
         }
         .listStyle(.sidebar)
+    }
+
+    private func heading(_ group: String?) -> some View {
+        Text(group ?? (store.groups.isEmpty ? "Servers" : "Ungrouped"))
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .textCase(.uppercase)
+            .padding(.top, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .contextMenu {
+                if let group {
+                    Button("Rename Group…") {
+                        groupName = group
+                        groupPrompt = .rename(group)
+                    }
+                    Button("Ungroup Servers") { store.dissolveGroup(group) }
+                } else {
+                    Text("Drag a server here to take it out of its group")
+                }
+            }
     }
 
     /// Which pane, if any, is currently displaying this connection.
@@ -84,6 +167,25 @@ struct ConnectionSidebar: View {
             }
         } else {
             Button("Connect") { Task { await model.connect(connection) } }
+        }
+
+        Divider()
+        Menu("Move to Group") {
+            Button("New Group…") {
+                groupName = ""
+                groupPrompt = .create(connection)
+            }
+            if !store.groups.isEmpty {
+                Divider()
+                ForEach(store.groups, id: \.self) { group in
+                    Button(group) { store.setGroup(group, for: connection) }
+                        .disabled(connection.group == group)
+                }
+            }
+            if connection.group != nil {
+                Divider()
+                Button("None") { store.setGroup(nil, for: connection) }
+            }
         }
 
         Divider()

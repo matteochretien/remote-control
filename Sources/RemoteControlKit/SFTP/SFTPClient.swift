@@ -16,11 +16,30 @@ import Cssh2
 public final class SFTPClient: TransferClient, @unchecked Sendable {
     private let connection: Connection
     private let secret: String?
-    private let queue = DispatchQueue(label: "com.remotecontrol.sftp")
+    /// `.utility` so a big transfer yields to the interface. Transfers are
+    /// throughput work that nobody is watching keystroke-by-keystroke, and the
+    /// scheduler backing off here is what keeps the rest of the machine usable
+    /// while several of these run at once.
+    private let queue = DispatchQueue(label: "com.remotecontrol.sftp", qos: .utility)
+    /// Shared throughput ceiling for this server, consulted between chunks.
+    /// Queue-confined like everything else on this client.
+    var rateGate: RateGate?
 
     private var socket: Int32 = -1
     var session: OpaquePointer?
     var sftp: OpaquePointer?
+
+    /// True between `connect()` and `disconnect()`. A session the *server* drops
+    /// is rebuilt on demand; one the app closed deliberately is left closed.
+    private var wantsConnection = false
+    private var keepaliveTimer: DispatchSourceTimer?
+    /// How long an idle session may sit before we ping it. Servers (sshd's
+    /// ClientAlive settings) and NAT middleboxes drop idle SSH flows after a
+    /// couple of minutes, so stay comfortably inside that.
+    private static let keepaliveInterval: TimeInterval = 45
+    /// Cap on a single TCP connect. Reconnects happen behind ordinary UI
+    /// actions, so they can't sit on the kernel's ~75s default.
+    private static let connectTimeout: TimeInterval = 10
 
     /// Sudo password for this session, in a buffer we can explicitly zero.
     /// Memory only — never written to disk, the Keychain, or a log — and wiped
@@ -68,26 +87,68 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         }
     }
 
+    /// Run queue-confined work, rebuilding a session the server has dropped.
+    ///
+    /// A session left idle gets closed from the far side — the server's own idle
+    /// timeout, or a firewall forgetting the flow — and the next call then fails
+    /// inside libssh2 with a socket error (the `-43` on FXP_OPEN* that greets you
+    /// after stepping away for a few minutes). Nothing there is the user's
+    /// problem, so notice the dead transport, rebuild it, and run the work as
+    /// though nothing had happened.
+    func perform<T>(_ work: @escaping () throws -> T) async throws -> T {
+        try await run {
+            if self.wantsConnection, self.sftp == nil || !self.transportIsAlive() {
+                try self.reconnectSync()
+            }
+            do {
+                return try work()
+            } catch {
+                // Only a dead link is worth retrying; a server saying "no" is a
+                // real answer and has to reach the caller unchanged.
+                guard self.wantsConnection, self.isTransportFailure() else { throw error }
+                try self.reconnectSync()
+                return try work()
+            }
+        }
+    }
+
     // MARK: - TransferClient
 
     public func connect() async throws { try await run { try self.connectSync() } }
     public func disconnect() async { try? await run { self.disconnectSync() } }
-    public func home() async throws -> String { try await run { try self.realpath(".") } }
-    public func list(_ path: String) async throws -> [FileEntry] { try await run { try self.listSync(path) } }
-    public func makeDirectory(_ path: String) async throws { try await run { try self.mkdirSync(path) } }
-    public func rename(_ from: String, to newPath: String) async throws { try await run { try self.renameSync(from, newPath) } }
-    public func remove(_ entry: FileEntry) async throws { try await run { try self.removeSync(entry) } }
+    public func setRateGate(_ gate: RateGate?) async { try? await run { self.rateGate = gate } }
+
+    /// Nothing to do: `perform` already notices a dead transport and rebuilds it
+    /// on the next call. Tearing the session down here would also throw away a
+    /// cached sudo credential that's still perfectly good.
+    public func recoverFromTransportFailure() async {}
+    public func home() async throws -> String { try await perform { try self.realpath(".") } }
+    public func list(_ path: String) async throws -> [FileEntry] { try await perform { try self.listSync(path) } }
+    public func makeDirectory(_ path: String) async throws { try await perform { try self.mkdirSync(path) } }
+    public func rename(_ from: String, to newPath: String) async throws { try await perform { try self.renameSync(from, newPath) } }
+    public func remove(_ entry: FileEntry) async throws { try await perform { try self.removeSync(entry) } }
 
     public func download(remote: String, to local: URL, progress: ProgressHandler?) async throws {
-        try await run { try self.downloadSync(remote: remote, to: local, progress: progress) }
+        try await perform { try self.downloadSync(remote: remote, to: local, progress: progress) }
     }
     public func upload(local: URL, to remote: String, progress: ProgressHandler?) async throws {
-        try await run { try self.uploadSync(local: local, to: remote, progress: progress) }
+        try await perform { try self.uploadSync(local: local, to: remote, progress: progress) }
     }
 
     // MARK: - Connection lifecycle (queue)
 
     private func connectSync() throws {
+        // A connect that dies halfway (handshake, auth) leaves a socket and a
+        // session behind; clean up rather than leak one per failed attempt.
+        do {
+            try openSessionSync()
+        } catch {
+            teardownSync()
+            throw error
+        }
+    }
+
+    private func openSessionSync() throws {
         _ = SFTPClient.initOnce
 
         socket = try Self.openSocket(host: connection.host, port: connection.port)
@@ -107,6 +168,85 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
             throw TransferError.operationFailed("Could not start SFTP subsystem: \(lastError())")
         }
         self.sftp = sftp
+        wantsConnection = true
+
+        // Keep the session warm. `want_reply: 0` so the server stays quiet:
+        // replies would pile up unread in the socket buffer while we're idle,
+        // which is exactly the state these pings exist to survive.
+        libssh2_keepalive_config(session, 0, UInt32(Self.keepaliveInterval))
+        startKeepaliveTimer()
+    }
+
+    private func startKeepaliveTimer() {
+        keepaliveTimer?.cancel()
+        // Fires on the same serial queue as every other call, so a keepalive can
+        // never interleave with an operation on the non-thread-safe session.
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(
+            deadline: .now() + Self.keepaliveInterval,
+            repeating: Self.keepaliveInterval,
+            leeway: .seconds(5)
+        )
+        timer.setEventHandler { [weak self] in self?.sendKeepalive() }
+        keepaliveTimer = timer
+        timer.resume()
+    }
+
+    private func sendKeepalive() {
+        guard wantsConnection, let session else { return }
+        var secondsToNext: Int32 = 0
+        if libssh2_keepalive_send(session, &secondsToNext) != 0 || !transportIsAlive() {
+            // The link is already gone. Drop it now so the next operation starts
+            // from a clean slate; reconnecting from here would risk blocking the
+            // queue for a connect timeout on a network that may still be down.
+            teardownSync()
+        }
+    }
+
+    /// Cheap check for a socket the peer has closed under us. `poll` plus a peek
+    /// costs nothing and catches the common case: the server timed the idle
+    /// session out and sent a FIN we haven't read yet.
+    private func transportIsAlive() -> Bool {
+        guard socket >= 0 else { return false }
+        var descriptor = pollfd(fd: socket, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, 0) > 0 else { return true }  // nothing pending
+        if descriptor.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 { return false }
+        var scratch: UInt8 = 0
+        let peeked = recv(socket, &scratch, 1, MSG_PEEK | MSG_DONTWAIT)
+        if peeked == 0 { return false }  // clean EOF: the server hung up
+        if peeked < 0 { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR }
+        return true
+    }
+
+    /// Classify a failed read or write mid-transfer.
+    ///
+    /// A socket that gave out is worth another attempt; a server refusing the
+    /// operation is not. The engine's retry logic reads the difference off the
+    /// error, so it has to be made here where libssh2 still knows.
+    func transferFailure(_ context: String) -> TransferError {
+        let detail = "\(context): \(lastError())"
+        return isTransportFailure() ? .transportFailed(detail) : .operationFailed(detail)
+    }
+
+    /// Did the last libssh2 call fail because the link died, rather than because
+    /// the server refused what we asked for?
+    func isTransportFailure() -> Bool {
+        guard let session else { return true }  // already torn down under us
+        return Self.transportErrors.contains(libssh2_session_last_errno(session))
+    }
+
+    private static let transportErrors: Set<Int32> = [
+        LIBSSH2_ERROR_SOCKET_SEND,
+        LIBSSH2_ERROR_SOCKET_RECV,
+        LIBSSH2_ERROR_SOCKET_DISCONNECT,
+        LIBSSH2_ERROR_SOCKET_TIMEOUT,
+    ]
+
+    /// Rebuild the transport in place. Everything the caller holds — paths, the
+    /// client itself, a cached sudo password — survives.
+    private func reconnectSync() throws {
+        teardownSync()
+        try connectSync()
     }
 
     private func authenticate(session: OpaquePointer) throws {
@@ -133,8 +273,10 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
             guard rc == 0 else {
                 throw TransferError.authenticationFailed("Password auth failed: \(lastError())")
             }
-        case .anonymous:
-            throw TransferError.unsupported("Anonymous auth is not available for SFTP")
+        case .anonymous, .token:
+            throw TransferError.unsupported(
+                "\(connection.authKind.label) is not available for SFTP"
+            )
         }
     }
 
@@ -203,7 +345,10 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         return hadIdentities ? .rejected : .noIdentities
     }
 
-    private func disconnectSync() {
+    /// Close the transport but leave the client usable — `perform` rebuilds it.
+    private func teardownSync() {
+        keepaliveTimer?.cancel()
+        keepaliveTimer = nil
         if let sftp { libssh2_sftp_shutdown(sftp) }
         sftp = nil
         if let session {
@@ -212,6 +357,14 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         }
         session = nil
         if socket >= 0 { close(socket); socket = -1 }
+        // A new SSH session means a new sudo timestamp on the server: the cached
+        // password is still good, but it has to prime sudo again before use.
+        sudoVerified = false
+    }
+
+    private func disconnectSync() {
+        wantsConnection = false
+        teardownSync()
         // Don't outlive the connection with a cached credential.
         wipeSudoCredential()
     }
@@ -315,20 +468,21 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         }
         defer { try? output.close() }
 
-        let chunkSize = 32 * 1024
+        let chunkSize = Self.chunkSize(for: rateGate)
         var buffer = [UInt8](repeating: 0, count: chunkSize)
         var received: UInt64 = 0
         while true {
+            rateGate?.waitSync(for: chunkSize)
             let n = buffer.withUnsafeMutableBytes { ptr in
                 libssh2_sftp_read(handle, ptr.baseAddress!.assumingMemoryBound(to: CChar.self), chunkSize)
             }
             if n == 0 { break }
-            if n < 0 { throw TransferError.operationFailed("Read error: \(lastError())") }
+            if n < 0 { throw transferFailure("Read error") }
             output.write(Data(bytes: buffer, count: n))
             received += UInt64(n)
-            if let progress, total > 0 { progress(Double(received) / Double(total)) }
+            progress?(TransferProgress(bytesCompleted: received, bytesTotal: total))
         }
-        progress?(1.0)
+        progress?(.done(total > 0 ? total : received))
     }
 
     private func uploadSync(local: URL, to remote: String, progress: ProgressHandler?) throws {
@@ -347,34 +501,48 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         }
         defer { libssh2_sftp_close_handle(handle) }
 
-        let chunkSize = 32 * 1024
+        let chunkSize = Self.chunkSize(for: rateGate)
         var sent: UInt64 = 0
         while true {
             let data = input.readData(ofLength: chunkSize)
             if data.isEmpty { break }
+            rateGate?.waitSync(for: data.count)
             try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 var offset = 0
                 let base = raw.baseAddress!.assumingMemoryBound(to: CChar.self)
                 while offset < data.count {
                     let n = libssh2_sftp_write(handle, base + offset, data.count - offset)
-                    if n < 0 { throw TransferError.operationFailed("Write error: \(lastError())") }
+                    if n < 0 { throw transferFailure("Write error") }
                     offset += n
                 }
             }
             sent += UInt64(data.count)
-            if let progress, let total, total > 0 { progress(Double(sent) / Double(total)) }
+            progress?(TransferProgress(bytesCompleted: sent, bytesTotal: total ?? 0))
         }
-        progress?(1.0)
+        progress?(.done(total ?? sent))
     }
 
     // MARK: - Helpers
+
+    /// How much to move between two trips through the rate gate.
+    ///
+    /// 256 KiB rather than the 32 KiB this used to use: SFTP acknowledges every
+    /// write, so small chunks spend the whole transfer waiting for round trips.
+    /// A gate with a low ceiling asks for something smaller so the pacing stays
+    /// smooth instead of lurching.
+    static func chunkSize(for gate: RateGate?) -> Int {
+        gate?.chunkSize(preferred: 256 * 1024) ?? (256 * 1024)
+    }
 
     /// Agent sockets worth trying, best first: the well-known third-party agents
     /// (Bitwarden, 1Password) ahead of $SSH_AUTH_SOCK. The environment value goes
     /// last because in a GUI launch it comes from launchd and names Apple's empty
     /// built-in agent; in a shell launch the real agent is usually already in the
     /// list above anyway. Only existing paths are returned.
-    static func agentSocketCandidates() -> [String] {
+    ///
+    /// Public because the app hands the same socket to an ssh session it spawns
+    /// in a terminal, which would otherwise inherit launchd's empty agent.
+    public static func agentSocketCandidates() -> [String] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         var paths = [
@@ -425,15 +593,51 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
 
         var node: UnsafeMutablePointer<addrinfo>? = first
         while let current = node {
-            let fd = Darwin.socket(current.pointee.ai_family, current.pointee.ai_socktype, current.pointee.ai_protocol)
-            if fd >= 0 {
-                if Darwin.connect(fd, current.pointee.ai_addr, current.pointee.ai_addrlen) == 0 {
-                    return fd
-                }
-                close(fd)
+            if let fd = connectSocket(to: current.pointee) {
+                configure(socket: fd)
+                return fd
             }
             node = current.pointee.ai_next
         }
         throw TransferError.connectionFailed("Could not connect to \(host):\(port)")
+    }
+
+    /// Connect one address, giving up after `connectTimeout`. The socket goes
+    /// non-blocking just for the connect so the wait is ours to bound, then back
+    /// to blocking, which is how the rest of the client drives libssh2.
+    private static func connectSocket(to address: addrinfo) -> Int32? {
+        let fd = Darwin.socket(address.ai_family, address.ai_socktype, address.ai_protocol)
+        guard fd >= 0 else { return nil }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var connected = Darwin.connect(fd, address.ai_addr, address.ai_addrlen) == 0
+        if !connected, errno == EINPROGRESS {
+            var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            if poll(&descriptor, 1, Int32(connectTimeout * 1000)) > 0 {
+                var socketError: Int32 = 0
+                var size = socklen_t(MemoryLayout<Int32>.size)
+                connected = getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &size) == 0
+                    && socketError == 0
+            }
+        }
+        guard connected else { close(fd); return nil }
+
+        _ = fcntl(fd, F_SETFL, flags)
+        return fd
+    }
+
+    private static func configure(socket fd: Int32) {
+        var on: Int32 = 1
+        // Writing to a socket the peer already closed raises SIGPIPE, which by
+        // default kills the process — libssh2 has no way to ask for otherwise,
+        // so the socket has to be told here.
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        // Kernel-level probing as a backstop for links that die silently (sleep,
+        // a Wi-Fi change): the connection then errors instead of hanging.
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var idle = Int32(keepaliveInterval)
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, socklen_t(MemoryLayout<Int32>.size))
     }
 }

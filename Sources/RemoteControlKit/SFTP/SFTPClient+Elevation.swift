@@ -30,13 +30,13 @@ extension SFTPClient: ElevatableClient {
     }
 
     public func verifySudo() async throws {
-        try await run { try self.primeSudoSync() }
+        try await perform { try self.primeSudoSync() }
     }
 
     /// Does this server let us sudo with no password at all?
     /// Used to avoid prompting for a password the server will never ask for.
     public func sudoWorksWithoutPassword() async -> Bool {
-        (try? await run {
+        (try? await perform {
             guard let session = self.session else { return false }
             let probe = try SSHExec.run(session: session, command: "sudo -n -v 2>/dev/null")
             if probe.succeeded { self.sudoVerified = true }
@@ -45,28 +45,28 @@ extension SFTPClient: ElevatableClient {
     }
 
     public func elevatedList(_ path: String) async throws -> [FileEntry] {
-        try await run { try self.elevatedListSync(path) }
+        try await perform { try self.elevatedListSync(path) }
     }
 
     public func elevatedDownload(remote: String, to local: URL, progress: ProgressHandler?) async throws {
-        try await run { try self.elevatedDownloadSync(remote: remote, to: local, progress: progress) }
+        try await perform { try self.elevatedDownloadSync(remote: remote, to: local, progress: progress) }
     }
 
     public func elevatedUpload(local: URL, to remote: String, progress: ProgressHandler?) async throws {
-        try await run { try self.elevatedUploadSync(local: local, to: remote, progress: progress) }
+        try await perform { try self.elevatedUploadSync(local: local, to: remote, progress: progress) }
     }
 
     public func elevatedMakeDirectory(_ path: String) async throws {
-        try await run { _ = try self.sudoSync("mkdir -p -- \(SSHExec.quote(path))") }
+        try await perform { _ = try self.sudoSync("mkdir -p -- \(SSHExec.quote(path))") }
     }
 
     public func elevatedRemove(_ entry: FileEntry) async throws {
         let flag = entry.isDirectory ? "-rf" : "-f"
-        try await run { _ = try self.sudoSync("rm \(flag) -- \(SSHExec.quote(entry.path))") }
+        try await perform { _ = try self.sudoSync("rm \(flag) -- \(SSHExec.quote(entry.path))") }
     }
 
     public func elevatedRename(_ from: String, to newPath: String) async throws {
-        try await run {
+        try await perform {
             _ = try self.sudoSync("mv -- \(SSHExec.quote(from)) \(SSHExec.quote(newPath))")
         }
     }
@@ -172,9 +172,10 @@ extension SFTPClient: ElevatableClient {
         _ = try sudoSync("cat -- \(SSHExec.quote(remote))", onStdout: { chunk in
             output.write(chunk)
             received += UInt64(chunk.count)
-            if let progress, total > 0 { progress(min(1.0, Double(received) / Double(total))) }
+            self.rateGate?.waitSync(for: chunk.count)
+            progress?(TransferProgress(bytesCompleted: received, bytesTotal: total))
         })
-        progress?(1.0)
+        progress?(.done(total > 0 ? total : received))
     }
 
     private func elevatedUploadSync(local: URL, to remote: String, progress: ProgressHandler?) throws {
@@ -185,14 +186,16 @@ extension SFTPClient: ElevatableClient {
         let total = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? UInt64) ?? nil
 
         var sent: UInt64 = 0
+        let chunkSize = Self.chunkSize(for: rateGate)
         _ = try sudoSync("tee -- \(SSHExec.quote(remote)) > /dev/null", stdin: {
-            let chunk = input.readData(ofLength: 32 * 1024)
+            let chunk = input.readData(ofLength: chunkSize)
             if chunk.isEmpty { return nil }
             sent += UInt64(chunk.count)
-            if let progress, let total, total > 0 { progress(min(1.0, Double(sent) / Double(total))) }
+            self.rateGate?.waitSync(for: chunk.count)
+            progress?(TransferProgress(bytesCompleted: sent, bytesTotal: total ?? 0))
             return chunk
         })
-        progress?(1.0)
+        progress?(.done(total ?? sent))
     }
 
     // MARK: - Listing parser

@@ -140,3 +140,23 @@ import Foundation
     #expect(SSHExec.quote("it's") == #"'it'\''s'"#)
     #expect(SSHExec.quote("; rm -rf /") == "'; rm -rf /'")
 }
+
+// MARK: - What FTP can do
+
+@Test func ftpStreamsARangeOnOneLogin() {
+    let client: TransferClient = TransferClientFactory.make(
+        for: Connection(name: "ftp", proto: .ftp, host: "h", username: "u", authKind: .password),
+        secret: "pw"
+    )
+    // The casts `FileAccess` and `MediaStreamServer` make to decide what a
+    // connection can do — asserting those is what stops a capability being
+    // dropped by accident.
+    #expect(client is RandomAccessReadable)
+    #expect(client is RangedFileDownloadable)
+    // Without this, playing a film means a fresh FTP login per 256 KB, which
+    // is invisible on a LAN and reduces a remote server to a stutter.
+    #expect(client is RangeStreamable)
+    // FTP can't write at an offset, and has no copy command at all.
+    #expect(!(client is RandomAccessWritable))
+    #expect(!(client is ServerSideCopyable))
+}
