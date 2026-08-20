@@ -21,6 +21,10 @@ struct FileTable: NSViewRepresentable {
     /// Rows, already filtered and sorted.
     let entries: [FileEntry]
     @Binding var selection: Set<FileEntry.ID>
+    /// The row being renamed in place, or nil. Setting it opens an editor on
+    /// that row; the table puts it back to nil when the edit ends, however it
+    /// ended.
+    @Binding var renaming: FileEntry.ID?
     /// Sizes worked out on request, and the ones still being counted.
     let folderSizes: [String: FolderSize]
     let measuring: Set<String>
@@ -40,6 +44,9 @@ struct FileTable: NSViewRepresentable {
     var preview: (FileEntry) -> Void
     /// The panel closed; whatever it was showing can go.
     var previewEnded: () -> Void
+    /// A rename the user confirmed. The name is trimmed, non-empty, legal, and
+    /// not the one the entry already had.
+    var commitRename: (FileEntry, String) -> Void
     var dragItem: (FileEntry) -> NSPasteboardWriting?
     /// A drop landed. `directory` is nil when it belongs in the folder on screen.
     var acceptDrop: (NSPasteboard, String?, Bool) -> Bool
@@ -48,7 +55,7 @@ struct FileTable: NSViewRepresentable {
 
     enum Key { case quickLook, open, clearSelection, rename }
 
-    private enum Column {
+    fileprivate enum Column {
         static let name = NSUserInterfaceItemIdentifier("name")
         static let size = NSUserInterfaceItemIdentifier("size")
         static let date = NSUserInterfaceItemIdentifier("date")
@@ -102,8 +109,7 @@ struct FileTable: NSViewRepresentable {
         context.coordinator.parent = self
 
         if context.coordinator.entries != entries {
-            context.coordinator.entries = entries
-            table.reloadData()
+            context.coordinator.setEntries(entries, in: table)
         } else if context.coordinator.sizesShown != folderSizes
                     || context.coordinator.measuringShown != measuring {
             // Only the size column moved; don't disturb selection or scrolling.
@@ -119,6 +125,7 @@ struct FileTable: NSViewRepresentable {
 
         context.coordinator.applySelection(selection, to: table)
         context.coordinator.syncQuickLook(quickLook)
+        context.coordinator.syncRenaming(renaming, in: table)
 
         if context.coordinator.scrollToken != scrollToken {
             context.coordinator.scrollToken = scrollToken
@@ -129,7 +136,8 @@ struct FileTable: NSViewRepresentable {
     // MARK: - Coordinator
 
     @MainActor
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate,
+                             NSTextFieldDelegate {
         var parent: FileTable
         var entries: [FileEntry] = []
         var sizesShown: [String: FolderSize] = [:]
@@ -142,6 +150,20 @@ struct FileTable: NSViewRepresentable {
         /// Set while the selection is being pushed *into* the table, so the
         /// change coming back out isn't mistaken for the user's doing.
         private var isApplyingSelection = false
+        /// The rename in progress, if any.
+        private var edit: Edit?
+        /// How far a hidden file's name is faded.
+        private static func alpha(for entry: FileEntry) -> CGFloat {
+            entry.isHidden ? 0.55 : 1
+        }
+        /// What the renaming binding last said, so only a real change acts on
+        /// the table — the same guard the selection and the panel use. It keeps
+        /// naming the row after that row's edit is over, so a SwiftUI pass that
+        /// arrives before the binding has been cleared doesn't read the value
+        /// still sitting in it as a fresh request and open the editor again.
+        private var renamingShown: FileEntry.ID?
+        /// A listing that landed mid-edit, held until the editor is gone.
+        private var pendingEntries: [FileEntry]?
 
         init(_ parent: FileTable) {
             self.parent = parent
@@ -171,13 +193,18 @@ struct FileTable: NSViewRepresentable {
 
             switch column.identifier {
             case Column.name:
+                // A cell recycled out from under an editor comes back dressed
+                // for editing; only the row actually being renamed keeps that.
+                if let field = cell.textField, field.isEditable, edit?.id != entry.id {
+                    dressAsLabel(field)
+                }
                 cell.imageView?.image = NSImage(
                     systemSymbolName: entry.symbol, accessibilityDescription: nil
                 )
                 cell.imageView?.contentTintColor = entry.isDirectory
                     ? .controlAccentColor : .secondaryLabelColor
                 cell.textField?.stringValue = entry.name
-                cell.textField?.alphaValue = entry.isHidden ? 0.55 : 1
+                cell.textField?.alphaValue = Self.alpha(for: entry)
             case Column.size:
                 cell.textField?.stringValue = sizeText(for: entry)
                 cell.textField?.textColor = .secondaryLabelColor
@@ -274,6 +301,236 @@ struct FileTable: NSViewRepresentable {
             }
         }
 
+        // MARK: Renaming
+
+        /// A rename in progress: which row it belongs to, what the row was
+        /// called before it started, and how the editor is expected to close.
+        private struct Edit {
+            let id: FileEntry.ID
+            let original: String
+            /// Escape: put the old name back and tell no one.
+            var isCancelled = false
+            /// Rows to move on by once this one is done — Tab and ⇧Tab.
+            var advance = 0
+        }
+
+        /// Take a new listing — but not while an editor is open on a row the
+        /// listing still has: swapping the rows out from under a half-typed
+        /// name loses the typing, and a pane refreshes itself for all sorts of
+        /// reasons the person renaming a file doesn't care about. The rows on
+        /// screen and `entries` have to move together, or row indices start
+        /// addressing the wrong files.
+        func setEntries(_ new: [FileEntry], in table: NSTableView) {
+            if let edit {
+                if new.contains(where: { $0.id == edit.id }) {
+                    pendingEntries = new
+                    return
+                }
+                // The row being edited is gone — deleted, or the pane has moved
+                // on. Nothing left to hold the listing back for.
+                self.edit?.isCancelled = true
+                closeEditor()
+            }
+            pendingEntries = nil
+            entries = new
+            table.reloadData()
+        }
+
+        /// Let in whatever the pane tried to show while the editor was open.
+        private func applyPendingEntries() {
+            guard let pending = pendingEntries, let table else { return }
+            pendingEntries = nil
+            entries = pending
+            table.reloadData()
+        }
+
+        func syncRenaming(_ id: FileEntry.ID?, in table: NSTableView) {
+            guard id != renamingShown else { return }
+            renamingShown = id
+            if let id {
+                beginEditing(id, in: table)
+            } else if edit != nil {
+                edit?.isCancelled = true
+                closeEditor()
+            }
+        }
+
+        private func beginEditing(_ id: FileEntry.ID, in table: NSTableView) {
+            guard let row = entries.firstIndex(where: { $0.id == id }),
+                  let entry = entry(at: row) else { clearRenaming(); return }
+            table.scrollRowToVisible(row)
+            let column = max(table.column(withIdentifier: Column.name), 0)
+            guard let cell = table.view(atColumn: column, row: row, makeIfNecessary: true)
+                    as? NSTableCellView,
+                  let field = cell.textField else { clearRenaming(); return }
+
+            edit = Edit(id: id, original: entry.name)
+            field.delegate = self
+            dressForEditing(field)
+            guard table.window?.makeFirstResponder(field) == true else {
+                edit = nil
+                dressAsLabel(field)
+                clearRenaming()
+                return
+            }
+            // Finder preselects the name and leaves the extension alone, so
+            // retyping a name doesn't quietly change what the file is.
+            field.currentEditor()?.selectedRange =
+                NSRange(location: 0, length: Self.stem(of: entry).utf16.count)
+        }
+
+        /// Hand focus back to the table, which is what actually ends an edit:
+        /// `controlTextDidEndEditing` then does the rest.
+        private func closeEditor() {
+            guard edit != nil, let table else { return }
+            table.window?.makeFirstResponder(table)
+        }
+
+        /// The part of a name Finder preselects: everything before the last dot.
+        /// A folder is all name, and so is a dot-file — the dot that starts
+        /// `.gitignore` separates nothing.
+        static func stem(of entry: FileEntry) -> String {
+            let name = entry.name
+            guard !entry.isDirectory else { return name }
+            let body = name.dropFirst(name.hasPrefix(".") ? 1 : 0)
+            guard let dot = body.lastIndex(of: "."), dot != body.startIndex else { return name }
+            return String(name[name.startIndex..<dot])
+        }
+
+        /// One text field, two looks: the label the row normally shows turns
+        /// into an editable field for the length of the edit and back again
+        /// after, so nothing has to be swapped in and out of the cell.
+        private func dressForEditing(_ field: NSTextField) {
+            field.isEditable = true
+            field.isSelectable = true
+            field.isBezeled = true
+            field.bezelStyle = .squareBezel
+            field.drawsBackground = true
+            field.backgroundColor = .textBackgroundColor
+            field.focusRingType = .default
+            field.usesSingleLineMode = true
+            // Whatever the row is, its editor is not the thing to fade out.
+            field.alphaValue = 1
+            // Truncation belongs to a label; a name being edited scrolls.
+            field.lineBreakMode = .byClipping
+            (field.cell as? NSTextFieldCell)?.isScrollable = true
+        }
+
+        private func dressAsLabel(_ field: NSTextField) {
+            field.isEditable = false
+            field.isSelectable = false
+            field.isBezeled = false
+            field.isBordered = false
+            field.drawsBackground = false
+            field.backgroundColor = .clear
+            field.focusRingType = .none
+            field.lineBreakMode = .byTruncatingMiddle
+            (field.cell as? NSTextFieldCell)?.isScrollable = false
+        }
+
+        /// Refuse to close on a name no filesystem here would take, the way
+        /// Finder refuses: the editor stays open with the typing still in it.
+        func control(_ control: NSControl, textShouldEndEditing fieldEditor: NSText) -> Bool {
+            guard let edit, !edit.isCancelled else { return true }
+            let typed = fieldEditor.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            // An empty field is a change of mind, not a bad name: it reverts.
+            guard !typed.isEmpty, typed != edit.original else { return true }
+            guard !typed.contains("/"), typed != ".", typed != ".." else {
+                NSSound.beep()
+                return false
+            }
+            // A name that's already taken. Worth catching here rather than
+            // letting it through: SFTP renames with OVERWRITE, WebDAV MOVEs
+            // with `Overwrite: T`, and most FTP servers replace on RNTO, so
+            // the file that was already wearing this name would go, with
+            // nothing asked and nothing to undo it with. Matched exactly —
+            // a case-sensitive server is entitled to hold both spellings.
+            guard !entries.contains(where: { $0.id != edit.id && $0.name == typed }) else {
+                NSSound.beep()
+                return false
+            }
+            return true
+        }
+
+        func control(
+            _ control: NSControl, textView: NSTextView, doCommandBy selector: Selector
+        ) -> Bool {
+            switch selector {
+            case #selector(NSResponder.cancelOperation(_:)):
+                edit?.isCancelled = true
+                closeEditor()
+                return true
+            case #selector(NSResponder.insertTab(_:)):
+                edit?.advance = 1
+                closeEditor()
+                return true
+            case #selector(NSResponder.insertBacktab(_:)):
+                edit?.advance = -1
+                closeEditor()
+                return true
+            default:
+                // Return, and everything else, the field editor handles itself.
+                return false
+            }
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let edit, let field = notification.object as? NSTextField else { return }
+            // Cleared first: making the table first responder below comes back
+            // through here, and the second pass has nothing left to do.
+            self.edit = nil
+            field.delegate = nil
+
+            let typed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let accepted = !edit.isCancelled && !typed.isEmpty && typed != edit.original
+            // A refused edit puts the old name back on screen. An accepted one
+            // leaves the new one there, and the listing that follows confirms
+            // it — or, if the server said no, quietly puts it right again.
+            if !accepted { field.stringValue = edit.original }
+            dressAsLabel(field)
+            if let entry = entries.first(where: { $0.id == edit.id }) {
+                field.alphaValue = Self.alpha(for: entry)
+            }
+            // Return leaves the field holding focus, and a label doesn't want
+            // it: the list has to have it back, or the arrow keys and F2 have
+            // nowhere to land.
+            if edit.advance == 0, let table, table.window?.firstResponder !== table {
+                table.window?.makeFirstResponder(table)
+            }
+            applyPendingEntries()
+            if accepted, let entry = entries.first(where: { $0.id == edit.id }) {
+                parent.commitRename(entry, typed)
+            }
+            advance(by: edit.advance, from: edit.id)
+        }
+
+        /// Tab carries the edit on to the next row, as it does in Finder.
+        private func advance(by delta: Int, from id: FileEntry.ID) {
+            guard delta != 0, let table,
+                  let row = entries.firstIndex(where: { $0.id == id }),
+                  entries.indices.contains(row + delta)
+            else { clearRenaming(); return }
+
+            let next = entries[row + delta].id
+            renamingShown = next
+            parent.renaming = next
+            parent.selection = [next]
+            applySelection([next], to: table)
+            beginEditing(next, in: table)
+        }
+
+        /// Put the binding back to nil now the editor is gone. A new listing
+        /// can tear an editor down from inside `updateNSView`, when SwiftUI is
+        /// mid-pass and won't take a write, so this one waits for the pass to
+        /// finish — and stands down if another edit started in the meantime.
+        private func clearRenaming() {
+            guard parent.renaming != nil else { return }
+            Task { [weak self] in
+                guard let self, self.edit == nil else { return }
+                self.parent.renaming = nil
+            }
+        }
+
         // MARK: Quick Look
 
         /// Bring the panel in line with the state the model holds.
@@ -322,6 +579,17 @@ struct FileTable: NSViewRepresentable {
             _ tableView: NSTableView, pasteboardWriterForRow row: Int
         ) -> NSPasteboardWriting? {
             entry(at: row).flatMap(parent.dragItem)
+        }
+
+        /// Tells the table a drag actually started, so the click that began it
+        /// isn't also taken for a click-pause-click rename.
+        func tableView(
+            _ tableView: NSTableView,
+            draggingSession session: NSDraggingSession,
+            willBeginAt screenPoint: NSPoint,
+            forRowIndexes rowIndexes: IndexSet
+        ) {
+            (tableView as? FileTableView)?.didDrag = true
         }
 
         // MARK: Dropping in
@@ -377,6 +645,11 @@ private final class FileTableView: NSTableView {
     var previewURL: URL?
     /// Watches keys while the panel is ours. See `startWatchingKeys`.
     private var keyMonitor: Any?
+    /// Set by the data source when a drag actually leaves the table, so the
+    /// click that started the drag isn't also read as a click on a name.
+    var didDrag = false
+    /// Finder's click-pause-click rename, waiting out the double-click window.
+    private var pendingRename: DispatchWorkItem?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -386,6 +659,7 @@ private final class FileTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
+        cancelPendingRename()
         let bare = event.isUnmodified
         switch event.charactersIgnoringModifiers {
         case " " where bare:
@@ -399,6 +673,66 @@ private final class FileTableView: NSTableView {
         default:
             super.keyDown(with: event)
         }
+    }
+
+    // MARK: - Click to rename
+
+    /// Finder's other way into a rename: click the name of the row that is
+    /// already selected, pause, and it turns into an editor.
+    ///
+    /// The pause is the double-click window — a second click cancels this one,
+    /// which is what keeps opening an item from turning into renaming it. The
+    /// wait can't be shorter for the same reason.
+    override func mouseDown(with event: NSEvent) {
+        cancelPendingRename()
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        // Only the row that was *already* the whole selection, and only its
+        // name: a first click selects, and the empty space beside a name isn't
+        // aiming at the name.
+        let armed = event.isUnmodified && event.clickCount == 1 && row >= 0
+            && selectedRowIndexes == IndexSet(integer: row) && hitsName(at: point, row: row)
+        didDrag = false
+
+        // Doesn't return until the mouse does: selection, double-clicks and
+        // drag tracking all happen inside here.
+        super.mouseDown(with: event)
+
+        guard armed, !didDrag, selectedRowIndexes == IndexSet(integer: row),
+              let id = coordinator?.entry(at: row)?.id else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.window?.firstResponder === self,
+                      self.selectedRowIndexes.count == 1,
+                      self.coordinator?.entry(at: self.selectedRow)?.id == id
+                else { return }
+                self.pendingRename = nil
+                self.coordinator?.parent.renaming = id
+            }
+        }
+        pendingRename = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + NSEvent.doubleClickInterval + 0.25, execute: work
+        )
+    }
+
+    private func cancelPendingRename() {
+        pendingRename?.cancel()
+        pendingRename = nil
+    }
+
+    /// Does this point land on the name itself, rather than on the empty space
+    /// the name column leaves after it?
+    private func hitsName(at point: NSPoint, row: Int) -> Bool {
+        let column = column(withIdentifier: FileTable.Column.name)
+        guard column >= 0,
+              let cell = view(atColumn: column, row: row, makeIfNecessary: false)
+                as? NSTableCellView,
+              let field = cell.textField
+        else { return false }
+        var frame = convert(field.frame, from: cell)
+        frame.size.width = min(frame.width, field.attributedStringValue.size().width + 4)
+        return frame.contains(point)
     }
 
     // MARK: - Quick Look
@@ -491,6 +825,7 @@ private final class FileTableView: NSTableView {
     /// Right-click acts on the row it landed on, selecting it first when it
     /// wasn't already part of the selection — as every file manager does.
     override func menu(for event: NSEvent) -> NSMenu? {
+        cancelPendingRename()
         guard let coordinator else { return nil }
         let point = convert(event.locationInWindow, from: nil)
         let row = self.row(at: point)

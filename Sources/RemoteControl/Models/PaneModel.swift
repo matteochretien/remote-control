@@ -315,10 +315,21 @@ final class PaneModel: Identifiable {
         }
     }
 
-    func cancelSudoPrompt() {
+    func cancelSudoPrompt() async {
         isAskingForSudoPassword = false
+        // A refused *operation* leaves the list showing what was asked for
+        // rather than what's there — a rename that never happened still reads
+        // as done, because the row was renamed on screen the moment it was
+        // typed. Turning the offer down has to put the listing back.
+        //
+        // A refused *listing* is the opposite: reloading it would only be
+        // refused again, and the offer the user just dismissed would come
+        // straight back up.
+        var refusedOperation = false
+        if case .operation = pendingElevation { refusedOperation = true }
         pendingElevation = nil
         pendingWork = nil
+        if refusedOperation { await load() }
     }
 
     private func applyElevation() async {
@@ -403,6 +414,9 @@ final class PaneModel: Identifiable {
         await perform("rename “\(entry.name)”") {
             try await self.access.rename(entry.path, to: newPath)
         }
+        // Rows are keyed by path, so the refresh would otherwise bring the item
+        // back unselected under its new name. Finder keeps it selected.
+        if entries.contains(where: { $0.path == newPath }) { selection = [newPath] }
     }
 
     /// Run a mutating operation, surface any error, then refresh the listing.

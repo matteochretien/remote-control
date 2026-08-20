@@ -9,8 +9,9 @@ struct FileBrowserPane: View {
 
     @State private var newFolderName = ""
     @State private var showNewFolder = false
-    @State private var renameTarget: FileEntry?
-    @State private var renameText = ""
+    /// The row the table is editing in place, by id. The editor lives in the
+    /// table; this is only how a menu or a key press reaches it.
+    @State private var renaming: FileEntry.ID?
     @State private var sudoPassword = ""
 
     private var otherPane: PaneModel { app.other(than: pane) }
@@ -40,22 +41,6 @@ struct FileBrowserPane: View {
             }
             Button("Cancel", role: .cancel) { newFolderName = "" }
         }
-        .alert("Rename", isPresented: Binding(
-            get: { renameTarget != nil },
-            set: { if !$0 { renameTarget = nil } }
-        )) {
-            TextField("New name", text: $renameText)
-            Button("Rename") {
-                if let target = renameTarget, !renameText.isEmpty, renameText != target.name {
-                    let text = renameText
-                    Task { await pane.rename(target, to: text) }
-                }
-                renameTarget = nil
-            }
-            .keyboardShortcut(.defaultAction)
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-                .keyboardShortcut(.cancelAction)
-        }
         .sheet(isPresented: $pane.isAskingForSudoPassword) {
             SudoPasswordSheet(
                 serverName: pane.title,
@@ -63,7 +48,7 @@ struct FileBrowserPane: View {
                 password: $sudoPassword,
                 onCancel: {
                     sudoPassword = ""
-                    pane.cancelSudoPrompt()
+                    Task { await pane.cancelSudoPrompt() }
                 },
                 onSubmit: {
                     let entered = sudoPassword
@@ -199,7 +184,7 @@ struct FileBrowserPane: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
-                Button("Dismiss") { pane.cancelSudoPrompt() }
+                Button("Dismiss") { Task { await pane.cancelSudoPrompt() } }
                     .controlSize(.small)
                 Button("Retry as Admin") {
                     Task { await pane.requestElevation() }
@@ -228,6 +213,7 @@ struct FileBrowserPane: View {
         FileTable(
             entries: pane.visibleEntries,
             selection: $pane.selection,
+            renaming: $renaming,
             folderSizes: pane.folderSizes,
             measuring: pane.measuring,
             scrollToken: pane.path,
@@ -241,6 +227,9 @@ struct FileBrowserPane: View {
                 // Only when it's still ours: the other pane may have just taken
                 // the panel over, and its preview mustn't be thrown away.
                 if app.quickLookState(for: pane) != nil { app.closeQuickLook() }
+            },
+            commitRename: { entry, newName in
+                Task { await pane.rename(entry, to: newName) }
             },
             dragItem: { entry in FileDrag.pasteboardItem(for: entry, in: pane, app: app) },
             acceptDrop: { pasteboard, folder, move in
@@ -281,14 +270,14 @@ struct FileBrowserPane: View {
         return true
     }
 
-    /// Start renaming the selected item. Confirmation is Return, cancel Escape —
-    /// both come from the alert's default/cancel button roles.
+    /// Start renaming the selected item in the row itself. Return commits,
+    /// Escape puts the old name back, Tab carries on to the next row — the
+    /// table runs all three.
     private func beginRename() -> KeyPress.Result {
         guard let entry = pane.selectedEntries.first, pane.selectedEntries.count == 1 else {
             return .ignored
         }
-        renameText = entry.name
-        renameTarget = entry
+        renaming = entry.id
         return .handled
     }
 
@@ -346,11 +335,8 @@ struct FileBrowserPane: View {
 
             Divider()
 
-            Button("Rename…") {
-                if let single {
-                    renameText = single.name
-                    renameTarget = single
-                }
+            Button("Rename") {
+                if let single { renaming = single.id }
             }
             .disabled(single == nil)
 
