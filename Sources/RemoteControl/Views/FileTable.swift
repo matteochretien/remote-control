@@ -538,7 +538,11 @@ struct FileTable: NSViewRepresentable {
             guard state != quickLookShown else { return }
             quickLookShown = state
             guard let table = table as? FileTableView else { return }
-            table.previewURL = state?.url
+            // The panel is told the file's own name whatever it's rendering, so
+            // a placeholder page doesn't put "Loading.html" in the title bar.
+            table.previewItem = state?.url.map {
+                PreviewItem(url: $0, title: state?.title)
+            }
             guard let panel = QLPreviewPanel.shared() else { return }
 
             guard let state else {
@@ -548,9 +552,9 @@ struct FileTable: NSViewRepresentable {
                 return
             }
             guard panel.isVisible else {
-                // Nothing to show yet — a copy still coming down from a server.
-                // Opening an empty panel only to fill it in a moment later is
-                // worse than opening it once, when the file is actually here.
+                // There is always something to show now — the file, or a page
+                // standing in for it — so the panel opens on the keystroke
+                // rather than whenever the bytes happen to arrive.
                 //
                 // Ordering it in makes it ask the responder chain who's driving,
                 // which lands on the focused table.
@@ -632,6 +636,21 @@ struct FileTable: NSViewRepresentable {
     }
 }
 
+/// What the Quick Look panel renders, and what it calls it.
+///
+/// The two come apart on a server: while the copy is on its way the panel is
+/// pointed at a placeholder page, and the title has to keep naming the file the
+/// user is actually looking at.
+private final class PreviewItem: NSObject, QLPreviewItem {
+    let previewItemURL: URL?
+    let previewItemTitle: String?
+
+    init(url: URL, title: String?) {
+        previewItemURL = url
+        previewItemTitle = title
+    }
+}
+
 // MARK: - The table view
 
 /// Keyboard and menu behaviour that belongs to the view rather than the
@@ -639,10 +658,10 @@ struct FileTable: NSViewRepresentable {
 /// be dragged anywhere, so a drop inside the app isn't refused.
 private final class FileTableView: NSTableView {
     weak var coordinator: FileTable.Coordinator?
-    /// The copy the Quick Look panel is showing while this table drives it.
-    /// nil while a remote file is still downloading, and for anything that has
-    /// no preview — the panel shows itself empty until one arrives.
-    var previewURL: URL?
+    /// What the Quick Look panel is showing while this table drives it: the
+    /// file itself, or the page standing in for one still on its way. nil only
+    /// when there is no panel to feed.
+    var previewItem: PreviewItem?
     /// Watches keys while the panel is ours. See `startWatchingKeys`.
     private var keyMonitor: Any?
     /// Set by the data source when a drag actually leaves the table, so the
@@ -756,7 +775,7 @@ private final class FileTableView: NSTableView {
             panel.dataSource = nil
             panel.delegate = nil
         }
-        previewURL = nil
+        previewItem = nil
         stopWatchingKeys()
         // Closed for good, or handed to the other pane — the model tells those
         // apart; from here both mean this table is done with it.
@@ -781,7 +800,7 @@ private final class FileTableView: NSTableView {
                 else { return event }
                 // Only while the panel has the keyboard: back in the list, the
                 // table moves the selection itself and the panel follows.
-                return self.stepping(on: event) ? nil : event
+                return self.takes(event) ? nil : event
             }
         }
     }
@@ -789,6 +808,21 @@ private final class FileTableView: NSTableView {
     private func stopWatchingKeys() {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
+    }
+
+    /// Keys the list still owns while the panel has the keyboard.
+    private func takes(_ event: NSEvent) -> Bool {
+        stepping(on: event) || opening(on: event)
+    }
+
+    /// Return opens what's on screen in its usual app, as it does in the list.
+    ///
+    /// This is also the way out of a preview the panel had to decline — a file
+    /// too large to fetch on spec still opens, and a film still streams.
+    private func opening(on event: NSEvent) -> Bool {
+        guard event.isUnmodified, event.charactersIgnoringModifiers == "\r" else { return false }
+        coordinator?.parent.keyCommand(.open)
+        return true
     }
 
     /// Move the selection if this is an arrow key. Answers whether it was one.
@@ -846,18 +880,18 @@ private final class FileTableView: NSTableView {
 
 extension FileTableView: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        previewURL == nil ? 0 : 1
+        previewItem == nil ? 0 : 1
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        previewURL as NSURL?
+        previewItem
     }
 
     /// Keys the panel doesn't want come here before it beeps at them. The
     /// monitor above normally takes the arrows first; this is the belt to its
     /// braces, and costs nothing when it never fires.
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        event.type == .keyDown && stepping(on: event)
+        event.type == .keyDown && takes(event)
     }
 
     /// The row the panel zooms out of and back into. A row that has been

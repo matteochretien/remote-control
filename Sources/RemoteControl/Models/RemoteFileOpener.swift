@@ -70,16 +70,16 @@ final class RemoteFileOpener {
     /// the moment the panel moves elsewhere. Both matter on one connection:
     /// browsing would otherwise queue behind a preview of something the user
     /// has already arrowed past.
-    func previewURL(
-        for entry: FileEntry,
-        access: FileAccess,
-        progress: ProgressHandler? = nil
-    ) async throws -> URL {
+    ///
+    /// No progress handler: the panel has nowhere to put one. Its placeholder
+    /// page can't update itself, so a moving figure would cost a panel reload
+    /// per tick — see `QuickLookPlaceholder`.
+    func previewURL(for entry: FileEntry, access: FileAccess) async throws -> URL {
         if access.isLocal { return URL(fileURLWithPath: entry.path) }
         let destination = Self.cacheURL(for: entry.name, folder: "Preview")
         do {
             try await access.withWorker { worker in
-                try await worker.download(entry.path, to: destination, progress: progress)
+                try await worker.download(entry.path, to: destination, progress: nil)
             }
         } catch {
             // Half a file is no use to anyone, and the cache shouldn't keep it.
@@ -87,6 +87,12 @@ final class RemoteFileOpener {
             throw error
         }
         return destination
+    }
+
+    /// A file for the panel's stand-in page, in the preview cache so that the
+    /// cleanup collecting previews collects these too.
+    static func placeholderURL() -> URL {
+        cacheURL(for: "Loading.html", folder: "Preview")
     }
 
     /// Remove a preview copy once the panel has closed. Only ever touches our

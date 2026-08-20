@@ -77,9 +77,14 @@ final class AppModel {
     struct QuickLookState: Equatable {
         let paneID: PaneModel.ID
         var entryID: FileEntry.ID
-        /// nil while a remote copy is still coming down, and for anything with
-        /// nothing to show — a folder on a server, say.
+        /// The name for the panel's title bar — always the file's own, never
+        /// the placeholder's.
+        var title: String
+        /// What the panel renders: the copy once it's here, and a placeholder
+        /// page until it is — or instead of it, when nothing is coming.
         var url: URL?
+        /// True while `url` is a stand-in rather than the file itself.
+        var isPlaceholder = false
     }
 
     var quickLook: QuickLookState? {
@@ -92,6 +97,20 @@ final class AppModel {
 
     /// The download feeding the panel, cancelled when the arrow keys move on.
     private var quickLookTask: Task<Void, Never>?
+
+    /// How big a file the panel will fetch on its own.
+    ///
+    /// A preview is speculative — the user arrowed onto a row, they didn't ask
+    /// for the file — so there has to be a point where guessing costs too much.
+    /// Past it, the panel says so and offers Return, which opens the file
+    /// properly: with a progress ticket, and streamed rather than copied when
+    /// it's media on a protocol that can seek.
+    static let previewSizeLimit: UInt64 = 100 * 1024 * 1024
+
+    /// How long a row must hold the selection before its preview is fetched.
+    /// Holding an arrow key down runs through a folder several rows at a time,
+    /// and none of the rows in between is worth a request.
+    private static let previewDebounce = Duration.milliseconds(200)
 
     /// A file whose properties are on screen, with the pane it came from.
     struct InspectionTarget: Identifiable {
@@ -819,6 +838,10 @@ final class AppModel {
 
     /// Folders navigate; files open in their default app.
     func activate(_ entry: FileEntry, in pane: PaneModel) async {
+        // Opening something is done looking at it. This is also the way out of
+        // a preview the panel had to turn down — a file too large to fetch on
+        // spec still opens, streamed where the protocol allows it.
+        if quickLookState(for: pane) != nil { closeQuickLook() }
         if entry.isDirectory {
             await pane.open(entry)
         } else {
@@ -844,26 +867,52 @@ final class AppModel {
 
     /// Open the Quick Look panel on an entry, or move an open panel to it.
     ///
-    /// The panel opens straight away and the preview fills in when it arrives:
-    /// arrowing through a folder on a slow server shouldn't stall on each file,
-    /// and the copy being fetched for a row you've already left is abandoned.
+    /// The panel opens on the spot, whatever the file is and wherever it lives:
+    /// a remote row gets a placeholder page saying what's happening, and the
+    /// copy replaces it when it lands. That's what keeps the arrow keys usable
+    /// on a server — a panel that only appeared once the bytes had arrived left
+    /// Space looking like it had missed the keystroke, and a panel with nothing
+    /// in it looked broken.
     func showQuickLook(_ entry: FileEntry, from pane: PaneModel) {
         quickLookTask?.cancel()
         quickLookTask = nil
-        quickLook = QuickLookState(paneID: pane.id, entryID: entry.id, url: nil)
+        quickLook = QuickLookState(paneID: pane.id, entryID: entry.id, title: entry.name)
 
         // A local file is already on disk — folders included, which Quick Look
-        // previews perfectly well. Anything else has to be fetched first, and a
-        // folder on a server has nothing to fetch.
+        // previews perfectly well.
         if pane.isLocal {
             quickLook?.url = URL(fileURLWithPath: entry.path)
             return
         }
-        guard !entry.isDirectory else { return }
+
+        // A folder on a server is the one thing there's nothing to fetch for:
+        // previewing it would mean fetching everything inside it.
+        guard !entry.isDirectory else {
+            showPlaceholder(
+                .unavailable(reason: "No preview for a folder on a server.", hint: nil),
+                for: entry, from: pane
+            )
+            return
+        }
+        guard entry.size <= Self.previewSizeLimit else {
+            showPlaceholder(
+                .unavailable(
+                    reason: "\(FileManager.sizeString(entry.size)) — too large to preview.",
+                    hint: "Press Return to open it."
+                ),
+                for: entry, from: pane
+            )
+            return
+        }
+
+        showPlaceholder(.loading(size: entry.size), for: entry, from: pane)
 
         let access = pane.access
         quickLookTask = Task { [weak self] in
-            guard let self else { return }
+            // Let the selection settle first. Held arrow keys pass over rows
+            // faster than this, so those rows cost nothing at all.
+            try? await Task.sleep(for: Self.previewDebounce)
+            guard let self, !Task.isCancelled else { return }
             do {
                 let url = try await opener.previewURL(for: entry, access: access)
                 guard isQuickLooking(entry, from: pane) else {
@@ -872,13 +921,36 @@ final class AppModel {
                     return
                 }
                 quickLook?.url = url
+                quickLook?.isPlaceholder = false
+            } catch is CancellationError {
+                // The panel moved on. Nothing to say.
             } catch {
-                // Cancelled, or the panel has moved on: either way there is
-                // nothing worth interrupting the user about.
                 guard !Task.isCancelled, isQuickLooking(entry, from: pane) else { return }
-                alertMessage = PaneModel.message(error)
+                // The panel is still on this row and has a placeholder up, so
+                // the failure belongs in it rather than in an alert over the
+                // top of everything.
+                showPlaceholder(
+                    .unavailable(reason: PaneModel.message(error), hint: nil),
+                    for: entry, from: pane
+                )
             }
         }
+    }
+
+    /// Put a stand-in page in the panel for a row on a server.
+    private func showPlaceholder(
+        _ state: QuickLookPlaceholder.State, for entry: FileEntry, from pane: PaneModel
+    ) {
+        guard isQuickLooking(entry, from: pane) else { return }
+        // A page of its own each time, and the one before it is binned by the
+        // `quickLook` setter: the panel caches an item by URL, so replacing a
+        // page in place would leave it showing what it read the first time.
+        let url = RemoteFileOpener.placeholderURL()
+        guard QuickLookPlaceholder.write(
+            name: entry.name, route: pane.title, state: state, to: url
+        ) else { return }
+        quickLook?.url = url
+        quickLook?.isPlaceholder = true
     }
 
     /// True while the panel is still on the row a preview was started for.
