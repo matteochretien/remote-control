@@ -128,8 +128,20 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
     public func rename(_ from: String, to newPath: String) async throws { try await perform { try self.renameSync(from, newPath) } }
     public func remove(_ entry: FileEntry) async throws { try await perform { try self.removeSync(entry) } }
 
+    /// Cancellable between chunks: a preview the user has already arrowed past
+    /// stops costing bandwidth, and — because every call on this client shares
+    /// one serial queue — stops holding up whatever they do next.
     public func download(remote: String, to local: URL, progress: ProgressHandler?) async throws {
-        try await perform { try self.downloadSync(remote: remote, to: local, progress: progress) }
+        let signal = CancellationSignal()
+        try await withTaskCancellationHandler {
+            try await perform {
+                try self.downloadSync(
+                    remote: remote, to: local, progress: progress, cancelled: signal
+                )
+            }
+        } onCancel: {
+            signal.cancel()
+        }
     }
     public func upload(local: URL, to remote: String, progress: ProgressHandler?) async throws {
         try await perform { try self.uploadSync(local: local, to: remote, progress: progress) }
@@ -450,8 +462,11 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         guard rc == 0 else { throw sftpFailure("Could not delete \(path)") }
     }
 
-    private func downloadSync(remote: String, to local: URL, progress: ProgressHandler?) throws {
+    private func downloadSync(
+        remote: String, to local: URL, progress: ProgressHandler?, cancelled: CancellationSignal
+    ) throws {
         guard let sftp else { throw TransferError.notConnected }
+        try cancelled.check()
         guard let handle = libssh2_sftp_open_ex(
             sftp, remote, UInt32(remote.utf8.count), UInt(LIBSSH2_FXF_READ), 0, LIBSSH2_SFTP_OPENFILE
         ) else {
@@ -472,6 +487,10 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         var buffer = [UInt8](repeating: 0, count: chunkSize)
         var received: UInt64 = 0
         while true {
+            // Ahead of the gate as well as the read: a rate-limited transfer
+            // spends most of its time asleep in `waitSync`, and a chunk of a
+            // file nobody is waiting for any more isn't worth sleeping for.
+            try cancelled.check()
             rateGate?.waitSync(for: chunkSize)
             let n = buffer.withUnsafeMutableBytes { ptr in
                 libssh2_sftp_read(handle, ptr.baseAddress!.assumingMemoryBound(to: CChar.self), chunkSize)

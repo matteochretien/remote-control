@@ -14,11 +14,20 @@ private final class FileSink {
     /// Called with each buffer's size, so a segmented download can keep its
     /// progress moving without waiting for the whole range.
     let received: (@Sendable (Int) -> Void)?
+    /// Watched by the write callback, which is the only way to interrupt a
+    /// `curl_easy_perform` already in flight — same trick as `ConsumerSink`.
+    let cancelled: CancellationSignal?
 
-    init(_ h: FileHandle, gate: RateGate?, received: (@Sendable (Int) -> Void)? = nil) {
+    init(
+        _ h: FileHandle,
+        gate: RateGate?,
+        received: (@Sendable (Int) -> Void)? = nil,
+        cancelled: CancellationSignal? = nil
+    ) {
         handle = h
         self.gate = gate
         self.received = received
+        self.cancelled = cancelled
     }
 }
 private final class FileSource {
@@ -53,6 +62,9 @@ private let writeToFile: rc_write_cb = { ptr, size, nmemb, userdata in
     let total = size * nmemb
     guard let ptr, let userdata, total > 0 else { return total }
     let sink = Unmanaged<FileSink>.fromOpaque(userdata).takeUnretainedValue()
+    // A short count is how you hang up on libcurl: the transfer ends rather
+    // than fetching the rest of a file nobody is waiting for.
+    if sink.cancelled?.isCancelled == true { return 0 }
     sink.gate?.waitSync(for: total)
     ptr.withMemoryRebound(to: UInt8.self, capacity: total) {
         sink.handle.write(Data(bytes: $0, count: total))
@@ -178,8 +190,19 @@ public final class FTPClient: TransferClient, @unchecked Sendable {
         let cmd = entry.isDirectory ? "RMD \(entry.path)" : "DELE \(entry.path)"
         try await run { try self.quoteSync([cmd]) }
     }
+    /// Cancellable mid-transfer: a preview the user has already arrowed past
+    /// stops costing bandwidth instead of running to completion unwatched.
     public func download(remote: String, to local: URL, progress: ProgressHandler?) async throws {
-        try await run { try self.downloadSync(remote: remote, to: local, progress: progress) }
+        let signal = CancellationSignal()
+        try await withTaskCancellationHandler {
+            try await run {
+                try self.downloadSync(
+                    remote: remote, to: local, progress: progress, cancelled: signal
+                )
+            }
+        } onCancel: {
+            signal.cancel()
+        }
     }
     public func upload(local: URL, to remote: String, progress: ProgressHandler?) async throws {
         try await run { try self.uploadSync(local: local, to: remote, progress: progress) }
@@ -279,7 +302,10 @@ public final class FTPClient: TransferClient, @unchecked Sendable {
         return Self.parseUnixListing(text, directory: dir)
     }
 
-    private func downloadSync(remote: String, to local: URL, progress: ProgressHandler?) throws {
+    private func downloadSync(
+        remote: String, to local: URL, progress: ProgressHandler?, cancelled: CancellationSignal
+    ) throws {
+        try cancelled.check()
         FileManager.default.createFile(atPath: local.path, contents: nil)
         guard let output = FileHandle(forWritingAtPath: local.path) else {
             throw TransferError.operationFailed("Could not create local file \(local.path)")
@@ -289,7 +315,7 @@ public final class FTPClient: TransferClient, @unchecked Sendable {
         let h = try makeHandle()
         defer { curl_easy_cleanup(h) }
         rc_setopt_str(h, CURLOPT_URL, fileURL(remote))
-        let sink = FileSink(output, gate: rateGate)
+        let sink = FileSink(output, gate: rateGate, cancelled: cancelled)
         rc_setopt_writefn(h, writeToFile)
         rc_setopt_ptr(h, CURLOPT_WRITEDATA, Unmanaged.passUnretained(sink).toOpaque())
 
@@ -300,7 +326,14 @@ public final class FTPClient: TransferClient, @unchecked Sendable {
             rc_setopt_xferfn(h, xferInfo)
             rc_setopt_ptr(h, CURLOPT_XFERINFODATA, Unmanaged.passUnretained(box!).toOpaque())
         }
-        try perform(h)
+        do {
+            try perform(h)
+        } catch {
+            // Hanging up looks like a write error from libcurl's side. Say what
+            // it really was, so the caller doesn't report it as a failure.
+            try cancelled.check()
+            throw error
+        }
         _ = box
         progress?(.done(LocalFileSystem.size(of: local.path)))
     }

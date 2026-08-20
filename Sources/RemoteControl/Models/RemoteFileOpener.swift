@@ -64,10 +64,28 @@ final class RemoteFileOpener {
     // MARK: - Quick Look
 
     /// A local URL suitable for Quick Look. Local files are previewed in place.
-    func previewURL(for entry: FileEntry, access: FileAccess) async throws -> URL {
+    ///
+    /// A preview is speculative — nobody asked for this file, they just landed
+    /// on the row — so it's fetched on a connection of its own and given up on
+    /// the moment the panel moves elsewhere. Both matter on one connection:
+    /// browsing would otherwise queue behind a preview of something the user
+    /// has already arrowed past.
+    func previewURL(
+        for entry: FileEntry,
+        access: FileAccess,
+        progress: ProgressHandler? = nil
+    ) async throws -> URL {
         if access.isLocal { return URL(fileURLWithPath: entry.path) }
         let destination = Self.cacheURL(for: entry.name, folder: "Preview")
-        try await access.download(entry.path, to: destination, progress: nil)
+        do {
+            try await access.withWorker { worker in
+                try await worker.download(entry.path, to: destination, progress: progress)
+            }
+        } catch {
+            // Half a file is no use to anyone, and the cache shouldn't keep it.
+            Self.discardPreview(destination)
+            throw error
+        }
         return destination
     }
 
