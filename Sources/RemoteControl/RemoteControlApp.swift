@@ -175,14 +175,17 @@ struct RemoteControlApp: App {
             CommandGroup(after: .toolbar) {
                 // Static title: a dynamic one depends on observation that a
                 // commands block doesn't reliably re-run, so it would go stale.
-                //
-                // No key equivalent. Finder's shift-cmd-. registered as cmd-/
-                // here — shifted punctuation resolves through the active
-                // keyboard layout, so it can't be relied on. The eye button in
-                // the pane header does the same job unambiguously.
                 Button("Show or Hide Hidden Files") {
                     model.activePane.showHiddenFiles.toggle()
                 }
+                // Finder's shift-cmd-. — but only with `.custom` localization.
+                // The default remaps punctuation through the active keyboard
+                // layout, which lands this on cmd-/ instead. `.custom` takes the
+                // key equivalent literally, so AppKit registers "." with
+                // shift+command, the same pair Finder's own menu item carries.
+                .keyboardShortcut(
+                    KeyboardShortcut(".", modifiers: [.command, .shift], localization: .custom)
+                )
             }
         }
     }

@@ -101,6 +101,7 @@ at to **Finder** — the selection, or the folder itself when nothing is selecte
 | Copy / move to the other pane | Context menu, or the arrow buttons in the bar |
 | Get Info (size, permissions, owner) | Context menu |
 | Show in Finder (local panes) | **Cmd-Shift-F**, the Finder button, or the context menu |
+| Show/hide hidden files | **Cmd-Shift-.**, the eye button, or the context menu |
 
 ### Opening files
 
