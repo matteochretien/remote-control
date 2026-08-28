@@ -251,7 +251,7 @@ struct TransferPanel: View {
     private var openFilesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Open Files").font(.headline)
-            Text("Temporary copies, removed when the app using them quits.")
+            Text("Temporary copies, removed once you close them or the app quits.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 

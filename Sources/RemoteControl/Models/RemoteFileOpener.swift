@@ -16,8 +16,10 @@ import RemoteControlKit
 /// * **Quick Look** just needs bytes on disk and never writes back.
 ///
 /// Cached copies are temporary and cleaned up: when the app that opened them
-/// quits, when the session closes, when the app exits, and on next launch for
-/// anything left behind by a crash.
+/// quits, when the editor stops holding the file open (closing a tab in a
+/// multi-document app like VS Code, without quitting it), when the session
+/// closes, when the app exits, and on next launch for anything left behind
+/// by a crash.
 @MainActor
 @Observable
 final class RemoteFileOpener {
@@ -35,6 +37,13 @@ final class RemoteFileOpener {
         var lastSize: UInt64
         /// Set while an upload is in flight so a slow write isn't sent twice.
         var isSyncing = false
+        /// True once `lsof` has actually seen the editor holding this file
+        /// open. Gates auto-close on the handle disappearing again, so an
+        /// editor that never keeps a descriptor open in the first place
+        /// can't be mistaken for one that already closed it.
+        var sawOpenHandle = false
+        /// Consecutive polls with no process holding the file open.
+        var missedHandleChecks = 0
     }
 
     /// A file being served to a player rather than downloaded.
@@ -301,6 +310,7 @@ final class RemoteFileOpener {
                 try? await Task.sleep(for: .seconds(1.5))
                 guard let self else { return }
                 await self.checkForChanges()
+                await self.checkOpenHandles()
                 if self.watches.isEmpty { return }
             }
         }
@@ -311,6 +321,48 @@ final class RemoteFileOpener {
             let stamp = Self.stamp(of: watch.localURL)
             guard stamp.modified > watch.lastModified || stamp.size != watch.lastSize else { continue }
             await pushBack(watch, stamp: stamp)
+        }
+    }
+
+    /// Whole-app quit (`observeAppTermination`) misses the common case of a
+    /// multi-document editor like VS Code, where closing the tab leaves the
+    /// app — and its PID — running. Most editors still hold a descriptor on
+    /// the file for as long as it's open in a window, so a handle that was
+    /// there and is now gone several polls in a row is a good proxy for "the
+    /// document itself was closed," even though the app wasn't.
+    private func checkOpenHandles() async {
+        for watch in watches where !watch.isSyncing {
+            let held = await Self.isHeldOpen(watch.localURL)
+            guard let index = watches.firstIndex(where: { $0.id == watch.id }) else { continue }
+            if held {
+                watches[index].sawOpenHandle = true
+                watches[index].missedHandleChecks = 0
+            } else if watches[index].sawOpenHandle {
+                watches[index].missedHandleChecks += 1
+                if watches[index].missedHandleChecks >= 4 {
+                    await close(watch.id)
+                }
+            }
+        }
+    }
+
+    private static func isHeldOpen(_ url: URL) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+            process.arguments = ["-t", url.path]
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            process.terminationHandler = { proc in
+                continuation.resume(returning: proc.terminationStatus == 0)
+            }
+            do {
+                try process.run()
+            } catch {
+                // Can't tell either way; assume held so a missing `lsof`
+                // never causes a file to vanish out from under an editor.
+                continuation.resume(returning: true)
+            }
         }
     }
 
