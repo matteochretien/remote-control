@@ -29,6 +29,33 @@ Scripts/make-app.sh          # → build/RemoteControl.app
 open build/RemoteControl.app
 ```
 
+Or install it for good:
+
+```sh
+Scripts/install.sh           # builds, then moves it to /Applications
+open -a RemoteControl
+```
+
+`install.sh` quits a running copy first, refuses to overwrite anything in
+`/Applications` that isn't this app, and re-registers the bundle so Finder and
+the Dock notice the new build.
+
+### The icon
+
+The app icon is drawn in code — `Scripts/AppIconArt.swift` — so there is no
+binary design file to keep in sync. `make-app.sh` copies `Resources/AppIcon.icns`
+into the bundle and regenerates it if it is missing. Three designs are in the
+art file; to switch, redraw and rebuild:
+
+```sh
+Scripts/make-icon.sh transfer   # folder (default) | transfer | remote
+```
+
+The tile fills its whole square with a 22.5% corner radius rather than sitting
+inset the way pre-Tahoe icons did: macOS 26 draws a grey plate behind any icon
+whose silhouette it doesn't recognise, and that shape is the one it adopts as
+its own — mask, shadow and all.
+
 ## Using it
 
 ### Connections
