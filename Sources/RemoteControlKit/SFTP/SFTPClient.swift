@@ -40,6 +40,10 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
     /// Cap on a single TCP connect. Reconnects happen behind ordinary UI
     /// actions, so they can't sit on the kernel's ~75s default.
     private static let connectTimeout: TimeInterval = 10
+    /// How long any one step of the SSH handshake may stall before the
+    /// connection is given up as a bad link. Only while connecting: afterwards
+    /// a command can legitimately run for minutes without a byte on the wire.
+    private static let handshakeTimeout: TimeInterval = 30
 
     /// Sudo password for this session, in a buffer we can explicitly zero.
     /// Memory only — never written to disk, the Keychain, or a log — and wiped
@@ -171,15 +175,26 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         self.session = session
         libssh2_session_set_blocking(session, 1)
 
-        let hs = libssh2_session_handshake(session, socket)
-        guard hs == 0 else { throw TransferError.connectionFailed("SSH handshake failed (\(hs))") }
+        // A packet lost mid-handshake otherwise leaves libssh2 waiting forever
+        // for a reply that isn't coming — the TCP connection is up, so nothing
+        // ever times it out.
+        libssh2_session_set_timeout(session, Int(Self.handshakeTimeout * 1000))
+        do {
+            let hs = libssh2_session_handshake(session, socket)
+            guard hs == 0 else { throw TransferError.connectionFailed("SSH handshake failed (\(hs))") }
 
-        try authenticate(session: session)
+            try authenticate(session: session)
 
-        guard let sftp = libssh2_sftp_init(session) else {
-            throw TransferError.operationFailed("Could not start SFTP subsystem: \(lastError())")
+            guard let sftp = libssh2_sftp_init(session) else {
+                throw TransferError.operationFailed("Could not start SFTP subsystem: \(lastError())")
+            }
+            self.sftp = sftp
+        } catch where libssh2_session_last_errno(session) == LIBSSH2_ERROR_TIMEOUT {
+            // A stall is the link's fault, not the server saying no: worth
+            // another try, whatever step it happened to interrupt.
+            throw TransferError.transportFailed("The server stopped responding while connecting.")
         }
-        self.sftp = sftp
+        libssh2_session_set_timeout(session, 0)
         wantsConnection = true
 
         // Keep the session warm. `want_reply: 0` so the server stays quiet:
@@ -252,6 +267,9 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
         LIBSSH2_ERROR_SOCKET_RECV,
         LIBSSH2_ERROR_SOCKET_DISCONNECT,
         LIBSSH2_ERROR_SOCKET_TIMEOUT,
+        // libssh2's own read timeout: a reply that never came, on a link that
+        // stalled without closing. Only a fresh connection gets past it.
+        LIBSSH2_ERROR_TIMEOUT,
     ]
 
     /// Rebuild the transport in place. Everything the caller holds — paths, the
@@ -581,6 +599,8 @@ public final class SFTPClient: TransferClient, @unchecked Sendable {
     /// Classify a failed SFTP call. `LIBSSH2_FX_PERMISSION_DENIED` is turned into a
     /// distinct error so the UI can offer to retry the operation with `sudo`.
     func sftpFailure(_ context: String) -> TransferError {
+        // A request that failed because the link did isn't the server's answer.
+        if isTransportFailure() { return .transportFailed("\(context): \(lastError())") }
         let permissionDenied: UInt = 3  // LIBSSH2_FX_PERMISSION_DENIED
         if let sftp, libssh2_sftp_last_error(sftp) == permissionDenied {
             return .permissionDenied(context)
