@@ -4,6 +4,39 @@ A native macOS client for **SFTP, FTP, SMB and WebDAV** with a two-pane browser.
 SFTP authenticates through the **ssh-agent** at `$SSH_AUTH_SOCK` (e.g. the
 **Bitwarden** SSH agent), or via key files / passwords.
 
+## Features
+
+**Connections**
+- SFTP, FTP, SMB and WebDAV (HTTPS or HTTP), several servers connected at once
+- Sign-in by ssh-agent, private key file, password, access token or anonymously,
+  depending on the protocol; secrets are stored in the Keychain
+- Server groups and reordering in the sidebar
+- Test Connection before saving
+
+**Browsing**
+- Two panes, each showing This Mac, a mounted disk or a server
+- Breadcrumb and Go to Folder, hidden-file toggle, Finder-like keyboard shortcuts
+- New folder, rename, delete, Get Info and on-demand folder sizes
+- Show in Finder, and Open in Terminal (local folders, or SSH on SFTP servers)
+
+**Transfers**
+- Local, server and server-to-server copies and moves
+- Drag and drop between panes and with Finder; cut, copy and paste
+- Several files at once, and large files split across connections where the
+  protocol allows it
+- Speed and connection limits, per server or for everything at once
+- Automatic retry of transient failures, and manual retry from the Transfers panel
+- A prompt before overwriting: Replace, Keep Both, Skip or Cancel
+
+**Opening files**
+- Quick Look previews
+- Audio and video stream without downloading the whole file first
+- Other files open in their app, and saved changes are uploaded back
+
+**Administrator access (SFTP)**
+- Retry as Admin runs an operation through `sudo`; the password is never written
+  to disk
+
 ## Requirements
 
 - macOS 26 (Tahoe).
