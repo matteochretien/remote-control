@@ -8,6 +8,11 @@ struct ContentView: View {
         splitView
             .task { await model.loadInitial() }
             .backspaceNavigation(model)
+            // Something may have been copied elsewhere while we were away, which
+            // ends a pending cut.
+            .onReceive(NotificationCenter.default.publisher(
+                for: NSApplication.didBecomeActiveNotification
+            )) { _ in model.dropStaleClipboard() }
             .modifier(SheetPresentation(model: model))
             .modifier(AlertPresentation(model: model))
     }

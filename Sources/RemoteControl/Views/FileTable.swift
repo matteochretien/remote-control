@@ -28,6 +28,8 @@ struct FileTable: NSViewRepresentable {
     /// Sizes worked out on request, and the ones still being counted.
     let folderSizes: [String: FolderSize]
     let measuring: Set<String>
+    /// Rows cut and not yet pasted, shown faded.
+    let cutPaths: Set<String>
     /// Changing this scrolls back to the top — a new folder starts at its top.
     let scrollToken: String
     /// The Quick Look panel while this pane is the one driving it; nil when the
@@ -39,6 +41,10 @@ struct FileTable: NSViewRepresentable {
     /// The table took focus, so this is the pane menu commands act on.
     var becameActive: () -> Void
     var keyCommand: (Key) -> Void
+    /// Edit ▸ Cut, Copy and Paste, which reach the focused table by themselves.
+    var copySelection: (_ cut: Bool) -> Void
+    var paste: () -> Void
+    var canPaste: () -> Bool
     /// Show this entry in the Quick Look panel, opening it if it's closed. Also
     /// how the arrow keys move the panel while it's up.
     var preview: (FileEntry) -> Void
@@ -122,6 +128,7 @@ struct FileTable: NSViewRepresentable {
         }
         context.coordinator.sizesShown = folderSizes
         context.coordinator.measuringShown = measuring
+        context.coordinator.applyCut(cutPaths, to: table)
 
         context.coordinator.applySelection(selection, to: table)
         context.coordinator.syncQuickLook(quickLook)
@@ -143,6 +150,7 @@ struct FileTable: NSViewRepresentable {
         var sizesShown: [String: FolderSize] = [:]
         var measuringShown: Set<String> = []
         var scrollToken = ""
+        private var cutShown: Set<String> = []
         /// What the panel was last told to show, so an unchanged state doesn't
         /// reload it on every SwiftUI pass.
         private(set) var quickLookShown: AppModel.QuickLookState?
@@ -153,8 +161,22 @@ struct FileTable: NSViewRepresentable {
         /// The rename in progress, if any.
         private var edit: Edit?
         /// How far a hidden file's name is faded.
-        private static func alpha(for entry: FileEntry) -> CGFloat {
-            entry.isHidden ? 0.55 : 1
+        private func alpha(for entry: FileEntry) -> CGFloat {
+            if cutShown.contains(entry.path) { return 0.4 }
+            return entry.isHidden ? 0.55 : 1
+        }
+
+        /// Fade the rows waiting to be moved, leaving an open editor alone.
+        func applyCut(_ paths: Set<String>, to table: NSTableView) {
+            guard paths != cutShown else { return }
+            cutShown = paths
+            let column = table.column(withIdentifier: Column.name)
+            guard column >= 0 else { return }
+            for (row, entry) in entries.enumerated() where entry.id != edit?.id {
+                let cell = table.view(atColumn: column, row: row, makeIfNecessary: false)
+                    as? NSTableCellView
+                cell?.textField?.alphaValue = alpha(for: entry)
+            }
         }
         /// What the renaming binding last said, so only a real change acts on
         /// the table — the same guard the selection and the panel use. It keeps
@@ -204,7 +226,7 @@ struct FileTable: NSViewRepresentable {
                 cell.imageView?.contentTintColor = entry.isDirectory
                     ? .controlAccentColor : .secondaryLabelColor
                 cell.textField?.stringValue = entry.name
-                cell.textField?.alphaValue = Self.alpha(for: entry)
+                cell.textField?.alphaValue = alpha(for: entry)
             case Column.size:
                 cell.textField?.stringValue = sizeText(for: entry)
                 cell.textField?.textColor = .secondaryLabelColor
@@ -489,7 +511,7 @@ struct FileTable: NSViewRepresentable {
             if !accepted { field.stringValue = edit.original }
             dressAsLabel(field)
             if let entry = entries.first(where: { $0.id == edit.id }) {
-                field.alphaValue = Self.alpha(for: entry)
+                field.alphaValue = alpha(for: entry)
             }
             // Return leaves the field holding focus, and a label doesn't want
             // it: the list has to have it back, or the arrow keys and F2 have
@@ -856,6 +878,15 @@ private final class FileTableView: NSTableView {
         return true
     }
 
+    // MARK: - Cut, copy, paste
+
+    // The standard Edit menu sends these up the responder chain, so they work
+    // while the list has the keyboard and a text field keeps its own.
+
+    @objc func copy(_ sender: Any?) { coordinator?.parent.copySelection(false) }
+    @objc func cut(_ sender: Any?) { coordinator?.parent.copySelection(true) }
+    @objc func paste(_ sender: Any?) { coordinator?.parent.paste() }
+
     /// Right-click acts on the row it landed on, selecting it first when it
     /// wasn't already part of the selection — as every file manager does.
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -873,6 +904,19 @@ private final class FileTableView: NSTableView {
 
         let ids = Set(selectedRowIndexes.compactMap { coordinator.entry(at: $0)?.id })
         return coordinator.parent.menu(row < 0 ? [] : ids)
+    }
+}
+
+extension FileTableView: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(copy(_:)), #selector(cut(_:)):
+            return numberOfSelectedRows > 0
+        case #selector(paste(_:)):
+            return coordinator?.parent.canPaste() ?? false
+        default:
+            return true
+        }
     }
 }
 

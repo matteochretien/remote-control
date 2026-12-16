@@ -98,10 +98,23 @@ at to **Finder** — the selection, or the folder itself when nothing is selecte
 | Go up a folder | **Backspace**, or Cmd-↑ |
 | Open selection | Cmd-↓ |
 | Clear selection | **Escape** |
+| Copy / cut / paste | **Cmd-C** / **Cmd-X** / **Cmd-V**, the Edit menu, or the context menu |
 | Copy / move to the other pane | Context menu, or the arrow buttons in the bar |
 | Get Info (size, permissions, owner) | Context menu |
 | Show in Finder (local panes) | **Cmd-Shift-F**, the Finder button, or the context menu |
 | Show/hide hidden files | **Cmd-Shift-.**, the eye button, or the context menu |
+
+### Copy, cut and paste
+
+Paste goes into the folder the pane is showing, on whichever server or disk that
+is. Pasting into the folder the items came from duplicates them ("report 2.pdf");
+cut rows are faded until they are pasted.
+
+It works with Finder too. Files copied there paste into any pane, and files
+copied from a local pane paste into Finder (Cmd-Option-V there moves them). Finder
+can only paste files that exist, so copying from a server also downloads the
+selection, up to 100 MB, and Finder can paste it once the transfer has finished.
+For anything larger, drag it out. A cut from a server pane pastes into panes only.
 
 ### Opening files
 

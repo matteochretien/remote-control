@@ -62,6 +62,11 @@ final class AppModel {
         await pending.pane.delete(pending.entries)
     }
 
+    /// What ⌘C or ⌘X last picked up; see `FileClipboard`.
+    var clipboard: FileClipboard?
+    /// Fetching a copied server item so Finder can paste it.
+    var clipboardDownload: Task<Void, Never>?
+
     // Sheet / overlay state
     var editingConnection: Connection?
     var inspecting: InspectionTarget?
@@ -131,6 +136,7 @@ final class AppModel {
         volumeObservers = Volumes.observe { [weak self] unmounted in
             self?.volumesChanged(unmounted)
         }
+        discardClipboardFiles()
     }
 
     var panes: [PaneModel] { [leftPane, rightPane] }
@@ -230,6 +236,7 @@ final class AppModel {
     /// App is quitting: push back anything edited, delete cached copies, and
     /// close every session so no sudo credential or socket outlives us.
     func shutDown() async {
+        discardClipboard()
         await opener.shutDown()
         await disconnectAll()
     }
@@ -352,7 +359,7 @@ final class AppModel {
     /// context menu, a drag between panes, a drag in from Finder, and the
     /// download behind a drag out to Finder. Returns true when every file landed.
     @discardableResult
-    private func run(
+    func run(
         _ entries: [FileEntry],
         from source: TransferSide,
         to destination: TransferSide,
@@ -557,7 +564,7 @@ final class AppModel {
     }
 
     /// "report.pdf" → "report 2.pdf", the way Finder numbers a second copy.
-    private static func freeName(from name: String, avoiding taken: inout Set<String>) -> String {
+    static func freeName(from name: String, avoiding taken: inout Set<String>) -> String {
         let base = (name as NSString).deletingPathExtension
         let suffix = (name as NSString).pathExtension
         var candidate = name
@@ -713,7 +720,7 @@ final class AppModel {
     }
 
     /// Is `directory` the folder at `path`, or somewhere under it?
-    private func isInside(_ directory: String, of path: String) -> Bool {
+    func isInside(_ directory: String, of path: String) -> Bool {
         directory == path || directory.hasPrefix(path.hasSuffix("/") ? path : path + "/")
     }
 

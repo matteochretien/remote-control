@@ -216,12 +216,18 @@ struct FileBrowserPane: View {
             renaming: $renaming,
             folderSizes: pane.folderSizes,
             measuring: pane.measuring,
+            cutPaths: app.cutPaths(in: pane),
             scrollToken: pane.path,
             quickLook: app.quickLookState(for: pane),
             activate: { entry in Task { await activate(entry) } },
             // Menu commands act on whichever pane you last worked in.
             becameActive: { app.markActive(pane) },
             keyCommand: handle(_:),
+            copySelection: { cut in
+                app.copyToClipboard(pane.selectedEntries, from: pane, cut: cut)
+            },
+            paste: { Task { await app.paste(into: pane) } },
+            canPaste: { app.canPaste },
             preview: { entry in app.showQuickLook(entry, from: pane) },
             previewEnded: {
                 // Only when it's still ours: the other pane may have just taken
@@ -326,6 +332,14 @@ struct FileBrowserPane: View {
 
             Divider()
 
+            Button("Cut") { app.copyToClipboard(targets, from: pane, cut: true) }
+            Button("Copy") { app.copyToClipboard(targets, from: pane, cut: false) }
+            if app.canPaste {
+                Button("Paste") { Task { await app.paste(into: pane) } }
+            }
+
+            Divider()
+
             Button(transferVerb(plural: targets.count > 1)) {
                 Task { await app.transfer(targets, from: pane, to: otherPane, move: false) }
             }
@@ -362,6 +376,9 @@ struct FileBrowserPane: View {
     @ViewBuilder
     private var emptySpaceMenu: some View {
         Button("New Folder…") { showNewFolder = true }
+        if app.canPaste {
+            Button("Paste") { Task { await app.paste(into: pane) } }
+        }
         Button("Refresh") { Task { await pane.load() } }
         Divider()
         if app.canRevealInFinder(pane) {
