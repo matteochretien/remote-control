@@ -22,7 +22,7 @@ let package = Package(
     ],
     dependencies: [
         // Pure-Swift SMB2/3 client (MIT). No C linkage needed.
-        .package(url: "git@github.com:kishikawakatsumi/SMBClient.git", from: "0.3.1"),
+        .package(url: "https://github.com/kishikawakatsumi/SMBClient.git", from: "0.3.1"),
     ],
     targets: [
         // libssh2 (Homebrew) — provides SFTP + ssh-agent auth via $SSH_AUTH_SOCK.
